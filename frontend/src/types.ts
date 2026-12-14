@@ -23,6 +23,13 @@ export interface LifeLogItem {
   created_at: string
 }
 
+export interface CharacterSummary {
+  id: string
+  name: string
+  avatar: string
+  tts_configured: boolean
+}
+
 export interface CharacterStatus {
   id: string
   name: string
@@ -32,6 +39,7 @@ export interface CharacterStatus {
   activity: string
   mood: string
   tts_enabled: boolean
+  tts_configured: boolean
   corrections_count: number
 }
 

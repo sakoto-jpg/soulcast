@@ -6,10 +6,15 @@ import LifeDrawer from './components/LifeDrawer.vue'
 import MessageBubble from './components/MessageBubble.vue'
 import { useAudioPlayer } from './composables/useAudioPlayer'
 import { useWebSocket } from './composables/useWebSocket'
-import type { CharacterStatus, LifeLogItem, MessageItem, WSEvent } from './types'
+import type { CharacterStatus, CharacterSummary, LifeLogItem, MessageItem, WSEvent } from './types'
+
+const STORAGE_CHAR_KEY = 'soulcast_active_character'
 
 const { autoPlay, enqueueAutoPlay, toggleAutoPlay } = useAudioPlayer()
 
+const characters = ref<CharacterSummary[]>([])
+const activeCharacterId = ref<string>(localStorage.getItem(STORAGE_CHAR_KEY) || '')
+const unreadIds = ref<string[]>([])
 const status = ref<CharacterStatus | null>(null)
 const messages = ref<MessageItem[]>([])
 const lifeLogs = ref<LifeLogItem[]>([])
@@ -66,29 +71,42 @@ function getTimeDivider(index: number): string | null {
 }
 
 function handleWsEvent(event: WSEvent) {
+  const currentId = activeCharacterId.value || status.value?.id || ''
+
   if (event.type === 'message' && event.data) {
-    upsertMessage(event.data as MessageItem)
+    const msg = event.data as MessageItem
+    if (!currentId || msg.character_id === currentId) {
+      upsertMessage(msg)
+    } else if (msg.role === 'assistant' && !unreadIds.value.includes(msg.character_id)) {
+      unreadIds.value.push(msg.character_id)
+    }
   } else if (
     (event.type === 'audio_ready' || event.type === 'audio_failed' || event.type === 'audio_pending') &&
     event.data
   ) {
     const updated = event.data as MessageItem
-    upsertMessage(updated)
-    if (event.type === 'audio_ready' && updated.audio_status === 'ready' && updated.audio_url) {
-      enqueueAutoPlay(updated.id, updated.audio_url)
+    if (!currentId || updated.character_id === currentId) {
+      upsertMessage(updated)
+      if (event.type === 'audio_ready' && updated.audio_status === 'ready' && updated.audio_url) {
+        enqueueAutoPlay(updated.id, updated.audio_url)
+      }
     }
   } else if (event.type === 'typing' && event.data) {
-    typing.value = Boolean(event.data.typing)
-    if (typing.value) scrollToBottom(true)
+    if (!currentId || event.data.character_id === currentId) {
+      typing.value = Boolean(event.data.typing)
+      if (typing.value) scrollToBottom(true)
+    }
   } else if (event.type === 'life_log' && event.data) {
     const log = event.data as LifeLogItem
-    if (!lifeLogs.value.some((l) => l.id === log.id)) {
-      lifeLogs.value.push(log)
-    }
-    if (status.value) {
-      status.value.activity = log.activity
-      status.value.mood = log.mood
-      if (log.weather_snapshot) status.value.weather = log.weather_snapshot
+    if (!currentId || log.character_id === currentId) {
+      if (!lifeLogs.value.some((l) => l.id === log.id)) {
+        lifeLogs.value.push(log)
+      }
+      if (status.value) {
+        status.value.activity = log.activity
+        status.value.mood = log.mood
+        if (log.weather_snapshot) status.value.weather = log.weather_snapshot
+      }
     }
   } else if (event.type === 'tts_toggled' && event.data && status.value) {
     status.value.tts_enabled = Boolean(event.data.enabled)
@@ -102,20 +120,48 @@ function handleWsEvent(event: WSEvent) {
 
 const { connected, sendMessage } = useWebSocket(handleWsEvent)
 
+async function loadCharacterData(characterId?: string) {
+  const qs = characterId ? `?character_id=${encodeURIComponent(characterId)}` : ''
+  const msgQs = characterId
+    ? `?character_id=${encodeURIComponent(characterId)}&limit=60`
+    : '?limit=60'
+  const [statusRes, msgRes, lifeRes] = await Promise.all([
+    fetch(`/api/status${qs}`),
+    fetch(`/api/messages${msgQs}`),
+    fetch(`/api/life-logs${qs}`),
+  ])
+  if (statusRes.ok) {
+    status.value = await statusRes.json()
+    if (status.value?.id) {
+      activeCharacterId.value = status.value.id
+      localStorage.setItem(STORAGE_CHAR_KEY, status.value.id)
+      unreadIds.value = unreadIds.value.filter((id) => id !== status.value?.id)
+    }
+  }
+  if (msgRes.ok) messages.value = await msgRes.json()
+  if (lifeRes.ok) lifeLogs.value = await lifeRes.json()
+  typing.value = false
+  scrollToBottom(false)
+}
+
 async function loadInitialData() {
   try {
-    const [statusRes, msgRes, lifeRes] = await Promise.all([
-      fetch('/api/status'),
-      fetch('/api/messages?limit=60'),
-      fetch('/api/life-logs'),
-    ])
-    if (statusRes.ok) status.value = await statusRes.json()
-    if (msgRes.ok) messages.value = await msgRes.json()
-    if (lifeRes.ok) lifeLogs.value = await lifeRes.json()
-    scrollToBottom(false)
-  } catch (e) {
+    const charsRes = await fetch('/api/characters')
+    if (charsRes.ok) {
+      characters.value = await charsRes.json()
+    }
+    const saved = activeCharacterId.value
+    const validSaved = saved && characters.value.some((c) => c.id === saved) ? saved : undefined
+    await loadCharacterData(validSaved)
+  } catch {
     errorBanner.value = '加载初始化数据失败，请检查后端服务是否运行'
   }
+}
+
+async function handleSelectCharacter(characterId: string) {
+  if (characterId === activeCharacterId.value) return
+  errorBanner.value = ''
+  await loadCharacterData(characterId)
 }
 
 async function handleSend(text: string) {
@@ -190,12 +236,15 @@ onMounted(loadInitialData)
     >
       <ChatHeader
         :status="status"
+        :characters="characters"
+        :unread-ids="unreadIds"
         :typing="typing"
         :connected="connected"
         :auto-play="autoPlay"
         @toggle-tts="handleToggleTts"
         @toggle-auto-play="toggleAutoPlay"
         @open-life="drawerOpen = true"
+        @select-character="handleSelectCharacter"
       />
 
       <div

@@ -35,6 +35,13 @@ class MemoryOut(BaseModel):
     created_at: str
 
 
+class CharacterSummaryOut(BaseModel):
+    id: str
+    name: str
+    avatar: str
+    tts_configured: bool
+
+
 class CharacterStatusOut(BaseModel):
     id: str
     name: str
@@ -44,4 +51,5 @@ class CharacterStatusOut(BaseModel):
     activity: str
     mood: str
     tts_enabled: bool
+    tts_configured: bool = True
     corrections_count: int

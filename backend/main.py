@@ -104,20 +104,22 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
             scheduler = AsyncIOScheduler()
 
             async def _scheduled_life_tick() -> None:
-                try:
-                    if not cfg.llm_api_key:
-                        return
-                    await life_engine.tick(cfg.default_character_id)
-                except Exception as exc:
-                    logger.warning("Scheduled life tick failed: %s", exc)
+                if not cfg.llm_api_key:
+                    return
+                for cid in loader.list_ids() or [cfg.default_character_id]:
+                    try:
+                        await life_engine.tick(cid)
+                    except Exception as exc:
+                        logger.warning("Scheduled life tick failed for %s: %s", cid, exc)
 
             async def _scheduled_daily_summary() -> None:
-                try:
-                    if not cfg.llm_api_key:
-                        return
-                    await memory_engine.summarize_day(cfg.default_character_id)
-                except Exception as exc:
-                    logger.warning("Scheduled daily summary failed: %s", exc)
+                if not cfg.llm_api_key:
+                    return
+                for cid in loader.list_ids() or [cfg.default_character_id]:
+                    try:
+                        await memory_engine.summarize_day(cid)
+                    except Exception as exc:
+                        logger.warning("Scheduled daily summary failed for %s: %s", cid, exc)
 
             scheduler.add_job(
                 _scheduled_life_tick,

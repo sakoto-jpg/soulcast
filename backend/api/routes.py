@@ -3,7 +3,13 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from backend.core.prompt_builder import get_now
-from backend.schemas.models import CharacterStatusOut, LifeLogOut, MemoryOut, MessageOut
+from backend.schemas.models import (
+    CharacterStatusOut,
+    CharacterSummaryOut,
+    LifeLogOut,
+    MemoryOut,
+    MessageOut,
+)
 
 router = APIRouter(prefix="/api")
 
@@ -28,6 +34,26 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@router.get("/characters", response_model=list[CharacterSummaryOut])
+async def list_characters(request: Request) -> list[CharacterSummaryOut]:
+    loader = request.app.state.loader
+    items: list[CharacterSummaryOut] = []
+    for cid in loader.list_ids():
+        try:
+            char = loader.get(cid)
+            items.append(
+                CharacterSummaryOut(
+                    id=char.meta.id,
+                    name=char.meta.name,
+                    avatar=char.meta.avatar,
+                    tts_configured=char.tts.is_configured(),
+                )
+            )
+        except Exception:
+            continue
+    return items
+
+
 @router.get("/status", response_model=CharacterStatusOut)
 async def get_status(request: Request, character_id: str | None = None) -> CharacterStatusOut:
     cid = character_id or request.app.state.settings.default_character_id
@@ -44,6 +70,7 @@ async def get_status(request: Request, character_id: str | None = None) -> Chara
         activity=latest_log.activity if latest_log else "在线中",
         mood=latest_log.mood if latest_log else "平静",
         tts_enabled=tts_on,
+        tts_configured=char.tts.is_configured(),
         corrections_count=len(char.corrections),
     )
 
