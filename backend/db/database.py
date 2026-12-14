@@ -1,0 +1,100 @@
+from pathlib import Path
+import aiosqlite
+
+
+SCHEMA_SQL = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    character_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'chat',
+    emotion TEXT NOT NULL DEFAULT '',
+    audio_path TEXT,
+    audio_status TEXT NOT NULL DEFAULT 'none',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_char_created
+ON messages(character_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS life_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    character_id TEXT NOT NULL,
+    log_date TEXT NOT NULL,
+    time_label TEXT NOT NULL,
+    mood TEXT NOT NULL,
+    activity TEXT NOT NULL,
+    content TEXT NOT NULL,
+    weather_snapshot TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_life_logs_char_date
+ON life_logs(character_id, log_date, id ASC);
+
+CREATE TABLE IF NOT EXISTS memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    character_id TEXT NOT NULL,
+    mem_type TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memories_char_created
+ON memories(character_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS app_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+FTS_TRIGRAM_SQL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts
+USING fts5(content, character_id UNINDEXED, content='memories', content_rowid='id', tokenize='trigram');
+
+CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts(rowid, content, character_id) VALUES (new.id, new.content, new.character_id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, content, character_id) VALUES ('delete', old.id, old.content, old.character_id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, content, character_id) VALUES ('delete', old.id, old.content, old.character_id);
+    INSERT INTO memories_fts(rowid, content, character_id) VALUES (new.id, new.content, new.character_id);
+END;
+"""
+
+
+class Database:
+    def __init__(self, db_path: Path):
+        self.db_path = db_path
+        self.fts_enabled = False
+
+    async def init(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.executescript(SCHEMA_SQL)
+            # 平滑迁移已有数据库：若缺少 emotion 列则补上
+            cur = await db.execute("PRAGMA table_info(messages)")
+            cols = {row[1] for row in await cur.fetchall()}
+            if "emotion" not in cols:
+                await db.execute("ALTER TABLE messages ADD COLUMN emotion TEXT NOT NULL DEFAULT ''")
+            try:
+                await db.executescript(FTS_TRIGRAM_SQL)
+                self.fts_enabled = True
+            except aiosqlite.OperationalError:
+                self.fts_enabled = False
+            await db.commit()
+
+    def connect(self) -> aiosqlite.Connection:
+        conn = aiosqlite.connect(self.db_path)
+        return conn

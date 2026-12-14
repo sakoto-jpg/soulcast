@@ -1,0 +1,214 @@
+import asyncio
+import os
+from pathlib import Path
+import time
+import pytest
+from fastapi.testclient import TestClient
+from backend.adapters.tts_gptsovits import clean_text_for_tts
+from backend.config import Settings
+from backend.core.character_loader import CharacterLoader
+from backend.core.chat_service import ChatService
+from backend.core.proactive import ProactiveService
+from backend.core.prompt_builder import build_chat_messages, get_now, split_bubbles, split_emotion_bubbles
+from backend.db.database import Database
+from backend.db.repository import Repository
+from backend.engines.life_engine import LifeEngine
+from backend.main import create_app
+
+
+class FakeLLM:
+    def __init__(self, reply: str = "[pouting]哪有！||[shy]我才刚醒没多久", json_reply: dict | None = None):
+        self.reply = reply
+        self.json_reply = json_reply or {
+            "mood": "嘴馋",
+            "activity": "窝着刷视频",
+            "content": "外面有点冷懒得出门，刷到一家烤串店看得好饿。",
+            "want_to_message": True,
+            "proactive_message": "突然好想吃烧烤||你晚饭吃了没",
+        }
+        self.last_messages = None
+
+    async def chat(self, messages, temperature=None, max_tokens=512):
+        self.last_messages = messages
+        return self.reply
+
+    async def chat_json(self, messages, temperature=0.7, max_tokens=512):
+        self.last_messages = messages
+        return self.json_reply
+
+
+class FakeTTS:
+    def __init__(self, audio_dir: Path):
+        self.audio_dir = audio_dir
+        self.calls: list[tuple[int, str, str]] = []
+
+    async def synthesize(self, message_id: int, text: str, tts_cfg, emotion: str = "") -> str | None:
+        self.calls.append((message_id, text, emotion))
+        self.audio_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"msg_{message_id}.wav"
+        (self.audio_dir / fname).write_bytes(b"RIFFfakewav")
+        return fname
+
+
+class FakeWeather:
+    async def get_summary(self, location) -> str:
+        return f"{location.city} 晴 12°C"
+
+
+class FakeNotifier:
+    def __init__(self):
+        self.sent: list[tuple[str, str]] = []
+
+    async def send(self, sender_name: str, message_text: str) -> bool:
+        self.sent.append((sender_name, message_text))
+        return True
+
+
+def test_split_bubbles_and_tts_clean():
+    bubbles = split_bubbles("*歪头* [pouting]哪有！||[shy]我才刚醒没多久||别乱说")
+    assert bubbles == ["哪有！", "我才刚醒没多久", "别乱说"]
+    emo_bubbles = split_emotion_bubbles(
+        "[pouting]哪有！||[shy]我才刚醒没多久||[unknown]随便说说",
+        allowed_emotions={"pouting", "shy", "happy"},
+    )
+    assert emo_bubbles == [("pouting", "哪有！"), ("shy", "我才刚醒没多久"), ("shy", "随便说说")]
+    assert clean_text_for_tts("快看这个 https://b23.tv/abc 笑死我了") == "快看这个 笑死我了"
+    assert clean_text_for_tts("https://b23.tv/abc") == ""
+
+
+def test_character_hot_reload(tmp_path: Path):
+    yaml_file = tmp_path / "demo.yaml"
+    yaml_file.write_text(
+        "meta:\n  id: demo\n  name: 测试角色\ncorrections: []\n",
+        encoding="utf-8",
+    )
+    loader = CharacterLoader(tmp_path)
+    cfg1 = loader.get("demo")
+    assert cfg1.corrections == []
+
+    # 修改文件内容并推进 mtime，验证热加载生效
+    yaml_file.write_text(
+        'meta:\n  id: demo\n  name: 测试角色\ncorrections:\n  - "不要每句话都加波浪号"\n',
+        encoding="utf-8",
+    )
+    future = time.time() + 2
+    os.utime(yaml_file, (future, future))
+
+    cfg2 = loader.get("demo")
+    assert cfg2.corrections == ["不要每句话都加波浪号"]
+
+
+@pytest.mark.asyncio
+async def test_chat_life_proactive_and_memory_pipeline(tmp_path: Path):
+    db = Database(tmp_path / "test.db")
+    await db.init()
+    repo = Repository(db)
+
+    chars_dir = tmp_path / "characters"
+    chars_dir.mkdir()
+    src_yaml = Path("/root/soulcast/characters/tiandou.yaml").read_text(encoding="utf-8")
+    # 填入 ref_audio_path 与一条 correction 用于测试 TTS 与纠偏注入
+    src_yaml = src_yaml.replace('ref_audio_path: ""', 'ref_audio_path: "/tmp/ref.wav"')
+    src_yaml = src_yaml.replace("corrections: []", 'corrections:\n  - "不要用波浪号"')
+    (chars_dir / "tiandou.yaml").write_text(src_yaml, encoding="utf-8")
+
+    loader = CharacterLoader(chars_dir)
+    events: list[dict] = []
+
+    async def broadcast(ev: dict):
+        events.append(ev)
+
+    llm = FakeLLM()
+    tts = FakeTTS(tmp_path / "audio")
+    weather = FakeWeather()
+    notifier = FakeNotifier()
+
+    proactive = ProactiveService(
+        repo=repo,
+        loader=loader,
+        tts=tts,
+        notifier=notifier,
+        broadcast=broadcast,
+        has_active_clients=lambda: False,
+        tts_global_enabled=True,
+    )
+    life_engine = LifeEngine(
+        repo=repo,
+        loader=loader,
+        llm=llm,
+        weather=weather,
+        proactive=proactive,
+        broadcast=broadcast,
+    )
+    chat_service = ChatService(
+        repo=repo,
+        loader=loader,
+        llm=llm,
+        tts=tts,
+        weather=weather,
+        broadcast=broadcast,
+        tts_global_enabled=True,
+    )
+
+    # 1. 写入一条记忆并验证检索
+    now = get_now("Asia/Shanghai")
+    await repo.add_memory("tiandou", "daily_summary", "对方说周五晚上想一起去吃火锅", now.isoformat())
+    found = await repo.search_memories("tiandou", "火锅", limit=3)
+    assert len(found) == 1
+    assert "火锅" in found[0].content
+
+    # 2. 触发生活引擎（含强制主动搭话与企业微信推送）
+    log = await life_engine.tick("tiandou", allow_proactive=True, force_proactive=True)
+    assert log.activity == "窝着刷视频"
+    assert len(notifier.sent) == 1
+    assert notifier.sent[0][0] == "恬豆"
+    assert "烧烤" in notifier.sent[0][1]
+
+    # 3. 发送对话消息，验证 Prompt 注入与多气泡 + 情绪透传 + 异步 TTS
+    replies = await chat_service.handle_user_message("tiandou", "你是不是又熬夜了", bubble_delay_seconds=0)
+    assert len(replies) == 2
+    assert replies[0].content == "哪有！"
+    assert replies[0].emotion == "pouting"
+    assert replies[1].content == "我才刚醒没多久"
+    assert replies[1].emotion == "shy"
+
+    # 等待异步 TTS 任务完成
+    await asyncio.sleep(0.1)
+    updated = await repo.get_message(replies[0].id)
+    assert updated is not None
+    assert updated.audio_status == "ready"
+    assert updated.audio_url == f"/api/audio/msg_{replies[0].id}.wav"
+    assert any(c[1] == "哪有！" and c[2] == "pouting" for c in tts.calls)
+    assert any(c[1] == "我才刚醒没多久" and c[2] == "shy" for c in tts.calls)
+
+    # 验证 System Prompt 包含了红线、纠偏、天气和今日生活碎片
+    sys_prompt = llm.last_messages[0]["content"]
+    assert "不要用波浪号" in sys_prompt
+    assert "绝对红线" in sys_prompt
+    assert "乌鲁木齐 晴 12°C" in sys_prompt
+    assert "窝着刷视频" in sys_prompt
+
+
+def test_fastapi_endpoints_and_spa(tmp_path: Path):
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        characters_dir=Path("/root/soulcast/characters"),
+        life_engine_enabled=False,
+    )
+    app = create_app(custom_settings=cfg, enable_scheduler=False)
+    with TestClient(app) as client:
+        assert client.get("/api/health").json() == {"status": "ok"}
+        status_resp = client.get("/api/status")
+        assert status_resp.status_code == 200
+        data = status_resp.json()
+        assert data["id"] == "tiandou"
+        assert data["name"] == "恬豆"
+
+        # 切换 TTS 开关
+        assert client.post("/api/settings/tts", json={"enabled": False}).json() == {"enabled": False}
+        assert client.get("/api/status").json()["tts_enabled"] is False
+
+        # 验证已构建的前端 SPA 静态首页可访问
+        spa_resp = client.get("/")
+        assert spa_resp.status_code == 200
+        assert "SoulCast" in spa_resp.text

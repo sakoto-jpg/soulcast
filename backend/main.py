@@ -1,0 +1,173 @@
+from contextlib import asynccontextmanager
+import logging
+from pathlib import Path
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from backend.adapters.llm import LLMAdapter
+from backend.adapters.notify import NotifyAdapter
+from backend.adapters.tts_gptsovits import GPTSoVITSAdapter
+from backend.adapters.weather import WeatherAdapter
+from backend.api.routes import router as api_router
+from backend.api.ws import ConnectionManager, router as ws_router
+from backend.config import Settings, settings as default_settings
+from backend.core.character_loader import CharacterLoader
+from backend.core.chat_service import ChatService
+from backend.core.proactive import ProactiveService
+from backend.db.database import Database
+from backend.db.repository import Repository
+from backend.engines.life_engine import LifeEngine
+from backend.engines.memory_engine import MemoryEngine
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("soulcast")
+
+
+def create_app(custom_settings: Settings | None = None, enable_scheduler: bool = True) -> FastAPI:
+    cfg = custom_settings or default_settings
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        cfg.ensure_dirs()
+        db = Database(cfg.db_path)
+        await db.init()
+        repo = Repository(db)
+        loader = CharacterLoader(cfg.characters_dir)
+        ws_manager = ConnectionManager()
+
+        llm = LLMAdapter(
+            base_url=cfg.llm_base_url,
+            api_key=cfg.llm_api_key,
+            model=cfg.llm_model,
+            temperature=cfg.llm_temperature,
+        )
+        tts = GPTSoVITSAdapter(
+            base_url=cfg.tts_base_url,
+            audio_dir=cfg.audio_dir,
+            timeout_seconds=cfg.tts_timeout_seconds,
+        )
+        weather = WeatherAdapter()
+        notifier = NotifyAdapter(cfg.notify_webhook_url, cfg.app_public_url)
+
+        chat_service = ChatService(
+            repo=repo,
+            loader=loader,
+            llm=llm,
+            tts=tts,
+            weather=weather,
+            broadcast=ws_manager.broadcast,
+            tts_global_enabled=cfg.tts_enabled,
+        )
+        proactive = ProactiveService(
+            repo=repo,
+            loader=loader,
+            tts=tts,
+            notifier=notifier,
+            broadcast=ws_manager.broadcast,
+            has_active_clients=ws_manager.has_clients,
+            tts_global_enabled=cfg.tts_enabled,
+            quiet_hours_start=cfg.quiet_hours_start,
+            quiet_hours_end=cfg.quiet_hours_end,
+            cooldown_minutes=cfg.proactive_cooldown_minutes,
+        )
+        life_engine = LifeEngine(
+            repo=repo,
+            loader=loader,
+            llm=llm,
+            weather=weather,
+            proactive=proactive,
+            broadcast=ws_manager.broadcast,
+        )
+        memory_engine = MemoryEngine(repo=repo, loader=loader, llm=llm)
+
+        app.state.settings = cfg
+        app.state.db = db
+        app.state.repo = repo
+        app.state.loader = loader
+        app.state.ws_manager = ws_manager
+        app.state.llm = llm
+        app.state.tts = tts
+        app.state.weather = weather
+        app.state.notifier = notifier
+        app.state.chat_service = chat_service
+        app.state.proactive = proactive
+        app.state.life_engine = life_engine
+        app.state.memory_engine = memory_engine
+
+        scheduler: AsyncIOScheduler | None = None
+        if enable_scheduler and cfg.life_engine_enabled:
+            scheduler = AsyncIOScheduler()
+
+            async def _scheduled_life_tick() -> None:
+                try:
+                    if not cfg.llm_api_key:
+                        return
+                    await life_engine.tick(cfg.default_character_id)
+                except Exception as exc:
+                    logger.warning("Scheduled life tick failed: %s", exc)
+
+            async def _scheduled_daily_summary() -> None:
+                try:
+                    if not cfg.llm_api_key:
+                        return
+                    await memory_engine.summarize_day(cfg.default_character_id)
+                except Exception as exc:
+                    logger.warning("Scheduled daily summary failed: %s", exc)
+
+            scheduler.add_job(
+                _scheduled_life_tick,
+                "interval",
+                minutes=cfg.life_engine_interval_minutes,
+                id="life_engine_tick",
+                replace_existing=True,
+            )
+            scheduler.add_job(
+                _scheduled_daily_summary,
+                "cron",
+                hour=23,
+                minute=55,
+                id="daily_memory_summary",
+                replace_existing=True,
+            )
+            scheduler.start()
+            logger.info("SoulCast scheduler started (life interval=%dm)", cfg.life_engine_interval_minutes)
+
+        yield
+
+        if scheduler:
+            scheduler.shutdown(wait=False)
+
+    app = FastAPI(title="SoulCast", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.include_router(api_router)
+    app.include_router(ws_router)
+
+    # 生产环境直接托管 frontend/dist 静态文件
+    frontend_dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+    if frontend_dist.exists():
+        assets_dir = frontend_dist / "assets"
+        if assets_dir.exists():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+        @app.get("/{full_path:path}")
+        async def serve_spa(full_path: str):
+            target = frontend_dist / full_path
+            if full_path and target.exists() and target.is_file():
+                return FileResponse(target)
+            return FileResponse(frontend_dist / "index.html")
+
+    return app
+
+
+app = create_app()
