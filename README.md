@@ -56,5 +56,6 @@ cd frontend && npm run dev
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 当前系统真实架构、模块划分、数据模型与核心调用链 |
 | [docs/CHARACTER_SCHEMA.md](docs/CHARACTER_SCHEMA.md) | `characters/<id>.yaml` 权威字段规范、热加载与情绪路由对齐 |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | 已完成里程碑、计划中功能与阶段目标 |
+| [docs/BACKLOG.md](docs/BACKLOG.md) | 产品待办列表（长期功能蓄水池、提出原因与前置条件） |
 | [docs/TECHNICAL_DEBT.md](docs/TECHNICAL_DEBT.md) | 已知技术债、初期有意妥协与后续清理计划 |
 | [PERSONA_DISTILLATION.md](PERSONA_DISTILLATION.md) | 录播 `.srt` 字幕 → `persona.yaml` 的人格蒸馏指南 |

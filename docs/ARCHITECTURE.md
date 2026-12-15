@@ -8,17 +8,20 @@
 
 ```mermaid
 flowchart LR
-    U["Web / PWA 前端 (Vue 3)"] <-->|REST + WebSocket| API["FastAPI (backend/)"]
+    U["Web / PWA 前端 (Vue 3 + SW)"] <-->|REST + WebSocket| API["FastAPI (backend/)"]
     API --> CS["ChatService"]
-    API --> LE["LifeEngine / MemoryEngine (APScheduler)"]
-    CS --> PB["PromptBuilder (人设+时空+生活+记忆+纠偏)"]
+    API --> LS["LifeScheduler (随机间隔) / MemoryEngine"]
+    LS --> LE["LifeEngine"]
+    API --> RC["RuntimeConfig (全局设置 + 用户作息)"]
+    RC --> DB[("SQLite WAL + FTS5")]
+    CS --> PB["PromptBuilder (人设+时空+作息+生活+记忆+纠偏)"]
     CS --> LLM["LLMAdapter (DeepSeek / OpenAI 兼容)"]
     CS --> TTS["GPTSoVITSAdapter (alltalk 10201 / api_v2 9880)"]
-    LE --> PRO["ProactiveService (静默/冷却控制)"]
+    LE --> PRO["ProactiveService (静默/主动冷却/近期聊天冷却)"]
     PRO --> Notify["NotifyAdapter (企业微信 / Apprise)"]
-    CS --> DB[("SQLite WAL + FTS5")]
+    CS --> DB
     LE --> DB
-    CL["CharacterLoader (mtime 热加载)"] --> PB
+    CL["CharacterLoader (mtime 热加载 + 在线保存)"] --> PB
     CL --> LE
     W["WeatherAdapter (Open-Meteo + 30m 缓存)"] --> PB
     W --> LE
@@ -28,16 +31,17 @@ flowchart LR
 
 | 目录 / 模块 | 职责 |
 | :--- | :--- |
-| `backend/main.py` | FastAPI 应用工厂、`lifespan` 依赖装配、APScheduler 定时任务（遍历全部角色）、生产环境静态托管 `frontend/dist` |
-| `backend/api/` | `routes.py` 提供 REST 接口（角色列表、状态、历史消息、生活日志、记忆、语音开关与音频文件服务）；`ws.py` 管理活跃 WebSocket 连接与实时消息收发 |
-| `backend/core/character_loader.py` | 加载 `characters/*.yaml`，基于文件 `mtime` 自动热重载，并通过 Pydantic 校验 |
-| `backend/core/prompt_builder.py` | 动态拼装 System Prompt（人设 + 情绪张力 + 实时时空/天气 + 今日生活 + 相关记忆 + `hard_rules` + `corrections` + 情绪标签要求）与历史上下文；解析 `||` 多气泡与 `[emotion]` 标签 |
+| `backend/main.py` | FastAPI 应用工厂、`lifespan` 依赖装配、随机生活调度器与每日记忆摘要任务、生产环境静态托管 `frontend/dist` |
+| `backend/api/` | `routes.py` 提供 REST 接口（角色列表/配置读写、状态、历史消息、生活日志、记忆、运行时全局设置、语音开关与音频文件服务）；`ws.py` 管理活跃 WebSocket 连接与实时消息收发 |
+| `backend/core/character_loader.py` | 加载与保存 `characters/*.yaml`，基于文件 `mtime` 自动热重载，并通过 Pydantic 校验 |
+| `backend/core/runtime_config.py` | 运行时全局配置管理（持久化至 SQLite `app_state`，支持 LLM/TTS/推送/生活调度/冷却参数实时生效）与 `UserSchedule` 全局用户作息格式化 |
+| `backend/core/prompt_builder.py` | 动态拼装 System Prompt（人设 + 情绪张力 + 实时时空/天气 + 用户作息提示 + 今日生活 + 相关记忆 + `hard_rules` + `corrections` + 情绪标签要求）与历史上下文；解析 `||` 多气泡与 `[emotion]` 标签 |
 | `backend/core/chat_service.py` | 编排用户对话：落库 → 拉取上下文 → LLM 回复 → 拆气泡逐条落库并推送 → 后台 `asyncio.create_task` 异步合成 TTS 并推送 `audio_ready` / `audio_failed` |
-| `backend/core/proactive.py` | 统一主动消息出口（供 `LifeEngine` 及未来冲浪引擎共用）：校验静默时段与冷却时间 → 落库 + WS 推送 + 异步 TTS + 无活跃客户端时企业微信提醒 |
-| `backend/engines/` | `life_engine.py` 定时生成连贯生活日志并低概率触发主动搭话；`memory_engine.py` 每日 `23:55` 提炼当天对话摘要存入 `memories` |
+| `backend/core/proactive.py` | 统一主动消息出口（供 `LifeEngine` 及未来冲浪引擎共用）：校验静默时段、主动冷却与近期聊天冷却 → 落库 + WS 推送 + 异步 TTS + 无活跃客户端时企业微信提醒 |
+| `backend/engines/` | `life_scheduler.py` 按角色独立在随机区间内调度下一次生活任务；`life_engine.py` 结合天气与用户作息生成连贯生活日志并低概率触发主动搭话；`memory_engine.py` 每日 `23:55` 提炼当天对话摘要存入 `memories` |
 | `backend/adapters/` | 外部服务隔离层：`llm.py`、`tts_gptsovits.py`、`weather.py`、`notify.py` |
 | `backend/db/` | `database.py` 负责 SQLite WAL 初始化、FTS5 `trigram` 虚表与幂等列迁移；`repository.py` 封装全部 CRUD 与记忆检索 |
-| `frontend/src/` | Vue 3 仿微信界面：多角色切换（记住上次角色 + 未读红点）、自动时间分割线、多气泡连发、语音条重试、`useAudioPlayer.ts` 顺序自动播放队列、今日动态抽屉 |
+| `frontend/src/` | Vue 3 仿微信 PWA 界面：响应式桌面左侧联系人侧边栏（`ContactSidebar.vue`）与移动端自适应抽屉、网页端设置中心（`SettingsModal.vue`，含全局设置/用户作息/角色 YAML 在线编辑）、Service Worker（`sw.js`）与多尺寸 PWA 图标、时间分割线、多气泡连发、语音条重试、`useAudioPlayer.ts` 顺序自动播放队列、今日动态抽屉 |
 
 ## 3. 核心数据模型（SQLite）
 
