@@ -12,6 +12,20 @@ class LLMAdapter:
         self.temperature = temperature
         self._client: AsyncOpenAI | None = None
 
+    def update_config(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        temperature: float,
+    ) -> None:
+        if base_url != self.base_url or api_key != self.api_key:
+            self._client = None
+        self.base_url = base_url
+        self.api_key = api_key
+        self.model = model
+        self.temperature = temperature
+
     def _get_client(self) -> AsyncOpenAI:
         if not self.api_key:
             raise RuntimeError("LLM_API_KEY 未配置，请在 .env 中填入你的 DeepSeek / OpenAI API Key。")

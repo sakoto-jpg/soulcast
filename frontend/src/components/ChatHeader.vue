@@ -15,6 +15,7 @@ const emit = defineEmits<{
   toggleTts: []
   toggleAutoPlay: []
   openLife: []
+  openSettings: []
   selectCharacter: [characterId: string]
 }>()
 
@@ -134,7 +135,16 @@ function choose(id: string) {
         class="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-neutral-700 border border-neutral-200 hover:bg-neutral-50 transition-colors"
         title="查看今日生活日志"
       >
-        今日动态
+        动态
+      </button>
+
+      <button
+        type="button"
+        @click="emit('openSettings')"
+        class="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-neutral-700 border border-neutral-200 hover:bg-neutral-50 transition-colors"
+        title="角色与全局系统设置"
+      >
+        设置
       </button>
     </div>
 

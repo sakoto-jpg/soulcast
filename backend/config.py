@@ -33,9 +33,12 @@ class Settings(BaseSettings):
     # 后台生活引擎
     life_engine_enabled: bool = True
     life_engine_interval_minutes: int = 150
+    life_interval_min_minutes: int = 90
+    life_interval_max_minutes: int = 210
     quiet_hours_start: int = 1
     quiet_hours_end: int = 8
     proactive_cooldown_minutes: int = 240
+    recent_chat_cooldown_minutes: int = 60
 
     @property
     def db_path(self) -> Path:

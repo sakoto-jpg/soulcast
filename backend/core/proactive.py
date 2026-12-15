@@ -31,6 +31,7 @@ class ProactiveService:
         quiet_hours_start: int = 1,
         quiet_hours_end: int = 8,
         cooldown_minutes: int = 240,
+        recent_chat_cooldown_minutes: int = 60,
     ):
         self.repo = repo
         self.loader = loader
@@ -42,6 +43,7 @@ class ProactiveService:
         self.quiet_hours_start = quiet_hours_start
         self.quiet_hours_end = quiet_hours_end
         self.cooldown_minutes = cooldown_minutes
+        self.recent_chat_cooldown_minutes = recent_chat_cooldown_minutes
 
     def _in_quiet_hours(self, hour: int) -> bool:
         if self.quiet_hours_start < self.quiet_hours_end:
@@ -63,6 +65,21 @@ class ProactiveService:
                     return False
             except Exception:
                 pass
+
+        # 最近对话冷却：如果刚和该角色聊过天不久，不打断/不重复主动搭话
+        if self.recent_chat_cooldown_minutes > 0:
+            last_msg = await self.repo.get_last_message(character_id)
+            if last_msg and last_msg.created_at:
+                try:
+                    msg_dt = datetime.fromisoformat(last_msg.created_at)
+                    if msg_dt.tzinfo is None:
+                        msg_dt = msg_dt.replace(tzinfo=now.tzinfo)
+                    since_chat_min = (now - msg_dt).total_seconds() / 60.0
+                    if since_chat_min < self.recent_chat_cooldown_minutes:
+                        return False
+                except Exception:
+                    pass
+
         return True
 
     async def send_proactive(

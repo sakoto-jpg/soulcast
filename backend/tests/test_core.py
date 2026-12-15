@@ -221,3 +221,118 @@ def test_fastapi_endpoints_and_spa(tmp_path: Path):
         spa_resp = client.get("/")
         assert spa_resp.status_code == 200
         assert "SoulCast" in spa_resp.text
+
+
+@pytest.mark.asyncio
+async def test_recent_chat_cooldown(tmp_path: Path):
+    from datetime import timedelta
+
+    db = Database(tmp_path / "cooldown.db")
+    await db.init()
+    repo = Repository(db)
+    chars_dir = tmp_path / "characters"
+    chars_dir.mkdir()
+    (chars_dir / "tiandou.yaml").write_text(
+        Path("/root/soulcast/characters/tiandou.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    loader = CharacterLoader(chars_dir)
+
+    async def broadcast(_ev: dict):
+        pass
+
+    proactive = ProactiveService(
+        repo=repo,
+        loader=loader,
+        tts=FakeTTS(tmp_path / "audio"),
+        notifier=FakeNotifier(),
+        broadcast=broadcast,
+        has_active_clients=lambda: False,
+        quiet_hours_start=1,
+        quiet_hours_end=8,
+        cooldown_minutes=240,
+        recent_chat_cooldown_minutes=60,
+    )
+
+    now = get_now("Asia/Shanghai").replace(hour=14, minute=0, second=0, microsecond=0)
+    # 无历史对话时允许发送
+    assert await proactive.can_send_proactive("tiandou", now) is True
+
+    # 15 分钟前刚聊过天 -> 应被最近对话冷却拦截
+    await repo.add_message(
+        character_id="tiandou",
+        role="user",
+        content="在干嘛",
+        group_id="g1",
+        created_at=(now - timedelta(minutes=15)).isoformat(),
+    )
+    assert await proactive.can_send_proactive("tiandou", now) is False
+
+    # 70 分钟后 -> 超过 60 分钟冷却，允许发送
+    assert await proactive.can_send_proactive("tiandou", now + timedelta(minutes=70)) is True
+
+
+def test_settings_and_character_config_apis(tmp_path: Path):
+    chars_dir = tmp_path / "characters"
+    chars_dir.mkdir()
+    (chars_dir / "tiandou.yaml").write_text(
+        Path("/root/soulcast/characters/tiandou.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        characters_dir=chars_dir,
+        llm_api_key="sk-secret-test-12345678",
+        life_engine_enabled=True,
+    )
+    app = create_app(custom_settings=cfg, enable_scheduler=True)
+    with TestClient(app) as client:
+        # 1. 读取全局设置：API Key 已脱敏，且随机调度器已为角色排程
+        g = client.get("/api/settings/global").json()
+        assert g["has_api_key"] is True
+        assert "12345678" not in g["llm_api_key_masked"]
+        assert "tiandou" in g["next_life_runs"]
+
+        # 2. 更新全局设置（llm_api_key 传 null 保留原值）
+        update_payload = {
+            "llm_base_url": g["llm_base_url"],
+            "llm_api_key": None,
+            "llm_model": "deepseek-chat",
+            "llm_temperature": 0.9,
+            "tts_enabled": True,
+            "tts_base_url": g["tts_base_url"],
+            "tts_timeout_seconds": 45.0,
+            "notify_webhook_url": "https://example.com/hook",
+            "app_public_url": "http://127.0.0.1:8001",
+            "life_engine_enabled": True,
+            "life_interval_min_minutes": 60,
+            "life_interval_max_minutes": 120,
+            "quiet_hours_start": 2,
+            "quiet_hours_end": 9,
+            "proactive_cooldown_minutes": 180,
+            "recent_chat_cooldown_minutes": 45,
+        }
+        r = client.put("/api/settings/global", json=update_payload)
+        assert r.status_code == 200
+        g2 = r.json()
+        assert g2["has_api_key"] is True
+        assert g2["life_interval_min_minutes"] == 60
+        assert g2["recent_chat_cooldown_minutes"] == 45
+        assert app.state.proactive.recent_chat_cooldown_minutes == 45
+        assert app.state.llm.api_key == "sk-secret-test-12345678"
+
+        # 3. 角色表单更新 corrections
+        c = client.get("/api/characters/tiandou/config").json()
+        assert c["config"]["meta"]["name"] == "恬豆"
+        r_upd = client.put(
+            "/api/characters/tiandou/config",
+            json={"corrections": ["不要每句话都加感叹号"]},
+        )
+        assert r_upd.status_code == 200
+        assert r_upd.json()["config"]["corrections"] == ["不要每句话都加感叹号"]
+
+        # 4. 非法 YAML 应被 400 拦截，不破坏原文件
+        r_bad = client.put("/api/characters/tiandou/config", json={"raw_yaml": "just_a_string"})
+        assert r_bad.status_code == 400
+

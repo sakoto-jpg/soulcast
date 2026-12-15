@@ -16,9 +16,11 @@ from backend.config import Settings, settings as default_settings
 from backend.core.character_loader import CharacterLoader
 from backend.core.chat_service import ChatService
 from backend.core.proactive import ProactiveService
+from backend.core.runtime_config import GlobalSettings, load_global_settings
 from backend.db.database import Database
 from backend.db.repository import Repository
 from backend.engines.life_engine import LifeEngine
+from backend.engines.life_scheduler import LifeScheduler
 from backend.engines.memory_engine import MemoryEngine
 
 logging.basicConfig(
@@ -39,20 +41,21 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
         repo = Repository(db)
         loader = CharacterLoader(cfg.characters_dir)
         ws_manager = ConnectionManager()
+        global_cfg = await load_global_settings(repo, cfg)
 
         llm = LLMAdapter(
-            base_url=cfg.llm_base_url,
-            api_key=cfg.llm_api_key,
-            model=cfg.llm_model,
-            temperature=cfg.llm_temperature,
+            base_url=global_cfg.llm_base_url,
+            api_key=global_cfg.llm_api_key,
+            model=global_cfg.llm_model,
+            temperature=global_cfg.llm_temperature,
         )
         tts = GPTSoVITSAdapter(
-            base_url=cfg.tts_base_url,
+            base_url=global_cfg.tts_base_url,
             audio_dir=cfg.audio_dir,
-            timeout_seconds=cfg.tts_timeout_seconds,
+            timeout_seconds=global_cfg.tts_timeout_seconds,
         )
         weather = WeatherAdapter()
-        notifier = NotifyAdapter(cfg.notify_webhook_url, cfg.app_public_url)
+        notifier = NotifyAdapter(global_cfg.notify_webhook_url, global_cfg.app_public_url)
 
         chat_service = ChatService(
             repo=repo,
@@ -61,7 +64,7 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
             tts=tts,
             weather=weather,
             broadcast=ws_manager.broadcast,
-            tts_global_enabled=cfg.tts_enabled,
+            tts_global_enabled=global_cfg.tts_enabled,
         )
         proactive = ProactiveService(
             repo=repo,
@@ -70,10 +73,11 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
             notifier=notifier,
             broadcast=ws_manager.broadcast,
             has_active_clients=ws_manager.has_clients,
-            tts_global_enabled=cfg.tts_enabled,
-            quiet_hours_start=cfg.quiet_hours_start,
-            quiet_hours_end=cfg.quiet_hours_end,
-            cooldown_minutes=cfg.proactive_cooldown_minutes,
+            tts_global_enabled=global_cfg.tts_enabled,
+            quiet_hours_start=global_cfg.quiet_hours_start,
+            quiet_hours_end=global_cfg.quiet_hours_end,
+            cooldown_minutes=global_cfg.proactive_cooldown_minutes,
+            recent_chat_cooldown_minutes=global_cfg.recent_chat_cooldown_minutes,
         )
         life_engine = LifeEngine(
             repo=repo,
@@ -85,7 +89,75 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
         )
         memory_engine = MemoryEngine(repo=repo, loader=loader, llm=llm)
 
+        scheduler: AsyncIOScheduler | None = None
+        life_scheduler: LifeScheduler | None = None
+        if enable_scheduler:
+            scheduler = AsyncIOScheduler()
+            life_scheduler = LifeScheduler(
+                scheduler=scheduler,
+                life_engine=life_engine,
+                loader=loader,
+                default_character_id=cfg.default_character_id,
+                enabled=global_cfg.life_engine_enabled,
+                min_minutes=global_cfg.life_interval_min_minutes,
+                max_minutes=global_cfg.life_interval_max_minutes,
+                has_api_key_fn=lambda: bool(app.state.global_settings.llm_api_key.strip()),
+            )
+
+            async def _scheduled_daily_summary() -> None:
+                if not app.state.global_settings.llm_api_key.strip():
+                    return
+                for cid in loader.list_ids() or [cfg.default_character_id]:
+                    try:
+                        await memory_engine.summarize_day(cid)
+                    except Exception as exc:
+                        logger.warning("Scheduled daily summary failed for %s: %s", cid, exc)
+
+            scheduler.add_job(
+                _scheduled_daily_summary,
+                "cron",
+                hour=23,
+                minute=55,
+                id="daily_memory_summary",
+                replace_existing=True,
+            )
+            scheduler.start()
+            life_scheduler.reschedule_all()
+            logger.info(
+                "SoulCast scheduler started (enabled=%s, random interval=%d-%dm)",
+                global_cfg.life_engine_enabled,
+                global_cfg.life_interval_min_minutes,
+                global_cfg.life_interval_max_minutes,
+            )
+
+        def apply_global_settings(new_cfg: GlobalSettings) -> None:
+            app.state.global_settings = new_cfg
+            llm.update_config(
+                base_url=new_cfg.llm_base_url,
+                api_key=new_cfg.llm_api_key,
+                model=new_cfg.llm_model,
+                temperature=new_cfg.llm_temperature,
+            )
+            tts.base_url = new_cfg.tts_base_url.rstrip("/")
+            tts.timeout_seconds = new_cfg.tts_timeout_seconds
+            notifier.webhook_url = new_cfg.notify_webhook_url.strip()
+            notifier.app_public_url = new_cfg.app_public_url.strip()
+            chat_service.tts_global_enabled = new_cfg.tts_enabled
+            proactive.tts_global_enabled = new_cfg.tts_enabled
+            proactive.quiet_hours_start = new_cfg.quiet_hours_start
+            proactive.quiet_hours_end = new_cfg.quiet_hours_end
+            proactive.cooldown_minutes = new_cfg.proactive_cooldown_minutes
+            proactive.recent_chat_cooldown_minutes = new_cfg.recent_chat_cooldown_minutes
+            if life_scheduler is not None:
+                life_scheduler.update_config(
+                    enabled=new_cfg.life_engine_enabled,
+                    min_minutes=new_cfg.life_interval_min_minutes,
+                    max_minutes=new_cfg.life_interval_max_minutes,
+                )
+
         app.state.settings = cfg
+        app.state.global_settings = global_cfg
+        app.state.apply_global_settings = apply_global_settings
         app.state.db = db
         app.state.repo = repo
         app.state.loader = loader
@@ -97,47 +169,8 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
         app.state.chat_service = chat_service
         app.state.proactive = proactive
         app.state.life_engine = life_engine
+        app.state.life_scheduler = life_scheduler
         app.state.memory_engine = memory_engine
-
-        scheduler: AsyncIOScheduler | None = None
-        if enable_scheduler and cfg.life_engine_enabled:
-            scheduler = AsyncIOScheduler()
-
-            async def _scheduled_life_tick() -> None:
-                if not cfg.llm_api_key:
-                    return
-                for cid in loader.list_ids() or [cfg.default_character_id]:
-                    try:
-                        await life_engine.tick(cid)
-                    except Exception as exc:
-                        logger.warning("Scheduled life tick failed for %s: %s", cid, exc)
-
-            async def _scheduled_daily_summary() -> None:
-                if not cfg.llm_api_key:
-                    return
-                for cid in loader.list_ids() or [cfg.default_character_id]:
-                    try:
-                        await memory_engine.summarize_day(cid)
-                    except Exception as exc:
-                        logger.warning("Scheduled daily summary failed for %s: %s", cid, exc)
-
-            scheduler.add_job(
-                _scheduled_life_tick,
-                "interval",
-                minutes=cfg.life_engine_interval_minutes,
-                id="life_engine_tick",
-                replace_existing=True,
-            )
-            scheduler.add_job(
-                _scheduled_daily_summary,
-                "cron",
-                hour=23,
-                minute=55,
-                id="daily_memory_summary",
-                replace_existing=True,
-            )
-            scheduler.start()
-            logger.info("SoulCast scheduler started (life interval=%dm)", cfg.life_engine_interval_minutes)
 
         yield
 

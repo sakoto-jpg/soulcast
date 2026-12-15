@@ -43,6 +43,65 @@ export interface CharacterStatus {
   corrections_count: number
 }
 
+export interface GlobalSettingsData {
+  llm_base_url: string
+  has_api_key: boolean
+  llm_api_key_masked: string
+  llm_model: string
+  llm_temperature: number
+  tts_enabled: boolean
+  tts_base_url: string
+  tts_timeout_seconds: number
+  notify_webhook_url: string
+  app_public_url: string
+  life_engine_enabled: boolean
+  life_interval_min_minutes: number
+  life_interval_max_minutes: number
+  quiet_hours_start: number
+  quiet_hours_end: number
+  proactive_cooldown_minutes: number
+  recent_chat_cooldown_minutes: number
+  next_life_runs: Record<string, string>
+}
+
+export interface CharacterConfigPayload {
+  config: {
+    meta: {
+      id: string
+      name: string
+      avatar: string
+      timezone: string
+      location: {
+        city: string
+        latitude: number
+        longitude: number
+      }
+    }
+    persona: {
+      core_identity: string
+      daily_routine: string
+    }
+    emotional_dynamics: {
+      relationship: string
+      user_nickname: string
+    }
+    tts: {
+      enabled: boolean
+      mode: string
+      voice: string
+      ref_audio_path: string
+      prompt_text: string
+      prompt_lang: string
+      text_lang: string
+      media_type: string
+      emotions: Record<string, string>
+      extra_params: Record<string, any>
+    }
+    corrections: string[]
+  }
+  raw_yaml: string
+}
+
 export interface WSEvent {
   type: 'message' | 'typing' | 'audio_pending' | 'audio_ready' | 'audio_failed' | 'life_log' | 'tts_toggled' | 'error' | 'pong'
   data?: any

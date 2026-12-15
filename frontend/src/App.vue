@@ -4,6 +4,7 @@ import ChatHeader from './components/ChatHeader.vue'
 import InputBar from './components/InputBar.vue'
 import LifeDrawer from './components/LifeDrawer.vue'
 import MessageBubble from './components/MessageBubble.vue'
+import SettingsModal from './components/SettingsModal.vue'
 import { useAudioPlayer } from './composables/useAudioPlayer'
 import { useWebSocket } from './composables/useWebSocket'
 import type { CharacterStatus, CharacterSummary, LifeLogItem, MessageItem, WSEvent } from './types'
@@ -20,6 +21,7 @@ const messages = ref<MessageItem[]>([])
 const lifeLogs = ref<LifeLogItem[]>([])
 const typing = ref(false)
 const drawerOpen = ref(false)
+const settingsOpen = ref(false)
 const triggeringLife = ref(false)
 const errorBanner = ref('')
 const listRef = ref<HTMLElement | null>(null)
@@ -164,6 +166,14 @@ async function handleSelectCharacter(characterId: string) {
   await loadCharacterData(characterId)
 }
 
+async function handleSettingsSaved() {
+  const charsRes = await fetch('/api/characters')
+  if (charsRes.ok) {
+    characters.value = await charsRes.json()
+  }
+  await loadCharacterData(activeCharacterId.value || undefined)
+}
+
 async function handleSend(text: string) {
   errorBanner.value = ''
   const sentViaWs = sendMessage(text, status.value?.id)
@@ -244,6 +254,7 @@ onMounted(loadInitialData)
         @toggle-tts="handleToggleTts"
         @toggle-auto-play="toggleAutoPlay"
         @open-life="drawerOpen = true"
+        @open-settings="settingsOpen = true"
         @select-character="handleSelectCharacter"
       />
 
@@ -283,6 +294,14 @@ onMounted(loadInitialData)
         :character-name="status?.name || '她'"
         @close="drawerOpen = false"
         @trigger-life="handleTriggerLife"
+      />
+
+      <SettingsModal
+        :open="settingsOpen"
+        :character-id="activeCharacterId || status?.id || 'tiandou'"
+        :character-name="status?.name || '角色'"
+        @close="settingsOpen = false"
+        @saved="handleSettingsSaved"
       />
     </main>
   </div>

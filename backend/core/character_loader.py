@@ -39,3 +39,35 @@ class CharacterLoader:
             if p.suffix in (".yaml", ".yml") and p.is_file():
                 ids.append(p.stem)
         return ids
+
+    def read_raw_yaml(self, character_id: str) -> str:
+        path = self._find_path(character_id)
+        return path.read_text(encoding="utf-8")
+
+    def save_config(self, character_id: str, config: CharacterConfig) -> CharacterConfig:
+        # 保持 meta.id 与文件名一致
+        config.meta.id = character_id
+        validated = CharacterConfig.model_validate(config.model_dump())
+        path = self._find_path(character_id)
+        dumped = yaml.safe_dump(
+            validated.model_dump(),
+            allow_unicode=True,
+            sort_keys=False,
+            width=120,
+        )
+        path.write_text(dumped, encoding="utf-8")
+        self._cache[character_id] = (path.stat().st_mtime, validated)
+        return validated
+
+    def save_raw_yaml(self, character_id: str, raw_yaml: str) -> CharacterConfig:
+        parsed = yaml.safe_load(raw_yaml)
+        if not isinstance(parsed, dict):
+            raise ValueError("YAML 顶层必须是一个对象（字典）")
+        if "meta" not in parsed or not isinstance(parsed["meta"], dict):
+            raise ValueError("YAML 缺少必填的 meta 节点")
+        parsed["meta"]["id"] = character_id
+        validated = CharacterConfig.model_validate(parsed)
+        path = self._find_path(character_id)
+        path.write_text(raw_yaml, encoding="utf-8")
+        self._cache[character_id] = (path.stat().st_mtime, validated)
+        return validated

@@ -1,8 +1,16 @@
 from pathlib import Path
+from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
+import yaml
 from backend.core.prompt_builder import get_now
+from backend.core.runtime_config import (
+    GlobalSettingsOut,
+    GlobalSettingsUpdate,
+    save_global_settings,
+)
+from backend.schemas.character import CharacterMeta, TTSConfig
 from backend.schemas.models import (
     CharacterStatusOut,
     CharacterSummaryOut,
@@ -27,6 +35,16 @@ class TriggerLifeIn(BaseModel):
 
 class ToggleTTSIn(BaseModel):
     enabled: bool
+
+
+class CharacterConfigUpdateIn(BaseModel):
+    raw_yaml: str | None = None
+    meta: CharacterMeta | None = None
+    tts: TTSConfig | None = None
+    corrections: list[str] | None = None
+    daily_routine: str | None = None
+    relationship: str | None = None
+    user_nickname: str | None = None
 
 
 @router.get("/health")
@@ -148,8 +166,78 @@ async def summarize_memories(request: Request, character_id: str | None = None, 
 @router.post("/settings/tts")
 async def toggle_tts(request: Request, body: ToggleTTSIn) -> dict[str, bool]:
     await request.app.state.repo.set_state("tts_enabled", "true" if body.enabled else "false")
+    if hasattr(request.app.state, "global_settings"):
+        request.app.state.global_settings.tts_enabled = body.enabled
     await request.app.state.ws_manager.broadcast({"type": "tts_toggled", "data": {"enabled": body.enabled}})
     return {"enabled": body.enabled}
+
+
+@router.get("/settings/global", response_model=GlobalSettingsOut)
+async def get_global_settings(request: Request) -> GlobalSettingsOut:
+    g = request.app.state.global_settings
+    ls = request.app.state.life_scheduler
+    next_runs = ls.get_next_runs() if ls is not None else {}
+    return GlobalSettingsOut.from_settings(g, next_life_runs=next_runs)
+
+
+@router.put("/settings/global", response_model=GlobalSettingsOut)
+async def update_global_settings(request: Request, body: GlobalSettingsUpdate) -> GlobalSettingsOut:
+    saved = await save_global_settings(
+        request.app.state.repo,
+        request.app.state.global_settings,
+        body,
+    )
+    request.app.state.apply_global_settings(saved)
+    await request.app.state.ws_manager.broadcast(
+        {"type": "tts_toggled", "data": {"enabled": saved.tts_enabled}}
+    )
+    ls = request.app.state.life_scheduler
+    next_runs = ls.get_next_runs() if ls is not None else {}
+    return GlobalSettingsOut.from_settings(saved, next_life_runs=next_runs)
+
+
+@router.get("/characters/{character_id}/config")
+async def get_character_config(request: Request, character_id: str) -> dict[str, Any]:
+    loader = request.app.state.loader
+    try:
+        char = loader.get(character_id)
+        raw_yaml = loader.read_raw_yaml(character_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"config": char.model_dump(), "raw_yaml": raw_yaml}
+
+
+@router.put("/characters/{character_id}/config")
+async def update_character_config(
+    request: Request,
+    character_id: str,
+    body: CharacterConfigUpdateIn,
+) -> dict[str, Any]:
+    loader = request.app.state.loader
+    try:
+        if body.raw_yaml is not None:
+            saved = loader.save_raw_yaml(character_id, body.raw_yaml)
+        else:
+            current = loader.get(character_id)
+            if body.meta is not None:
+                current.meta = body.meta
+            if body.tts is not None:
+                current.tts = body.tts
+            if body.corrections is not None:
+                current.corrections = [c.strip() for c in body.corrections if c.strip()]
+            if body.daily_routine is not None:
+                current.persona.daily_routine = body.daily_routine
+            if body.relationship is not None:
+                current.emotional_dynamics.relationship = body.relationship
+            if body.user_nickname is not None:
+                current.emotional_dynamics.user_nickname = body.user_nickname
+            saved = loader.save_config(character_id, current)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (yaml.YAMLError, ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"配置格式校验失败：{exc}") from exc
+
+    return {"config": saved.model_dump(), "raw_yaml": loader.read_raw_yaml(character_id)}
 
 
 @router.get("/audio/{filename}")
