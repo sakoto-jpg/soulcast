@@ -65,6 +65,7 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
             weather=weather,
             broadcast=ws_manager.broadcast,
             tts_global_enabled=global_cfg.tts_enabled,
+            get_user_schedule=lambda: app.state.global_settings.user_schedule,
         )
         proactive = ProactiveService(
             repo=repo,
@@ -86,6 +87,7 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
             weather=weather,
             proactive=proactive,
             broadcast=ws_manager.broadcast,
+            get_user_schedule=lambda: app.state.global_settings.user_schedule,
         )
         memory_engine = MemoryEngine(repo=repo, loader=loader, llm=llm)
 

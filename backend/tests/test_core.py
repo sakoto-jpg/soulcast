@@ -312,6 +312,14 @@ def test_settings_and_character_config_apis(tmp_path: Path):
             "quiet_hours_end": 9,
             "proactive_cooldown_minutes": 180,
             "recent_chat_cooldown_minutes": 45,
+            "user_schedule": {
+                "wake_time": "08:30",
+                "breakfast_range": "08:30-09:30",
+                "lunch_range": "12:30-14:00",
+                "dinner_range": "19:00-20:30",
+                "sleep_time": "23:45",
+                "custom_notes": "工作日白天上班",
+            },
         }
         r = client.put("/api/settings/global", json=update_payload)
         assert r.status_code == 200
@@ -319,8 +327,22 @@ def test_settings_and_character_config_apis(tmp_path: Path):
         assert g2["has_api_key"] is True
         assert g2["life_interval_min_minutes"] == 60
         assert g2["recent_chat_cooldown_minutes"] == 45
+        assert g2["user_schedule"]["lunch_range"] == "12:30-14:00"
+        assert g2["user_schedule"]["custom_notes"] == "工作日白天上班"
         assert app.state.proactive.recent_chat_cooldown_minutes == 45
         assert app.state.llm.api_key == "sk-secret-test-12345678"
+
+        # 验证作息上下文格式化命中饭点与睡前提示
+        from backend.core.runtime_config import format_user_schedule_context
+
+        lunch_dt = get_now("Asia/Shanghai").replace(hour=13, minute=0)
+        ctx_lunch = format_user_schedule_context(app.state.global_settings.user_schedule, lunch_dt)
+        assert "午餐时段" in ctx_lunch
+        assert "工作日白天上班" in ctx_lunch
+
+        sleep_dt = get_now("Asia/Shanghai").replace(hour=23, minute=20)
+        ctx_sleep = format_user_schedule_context(app.state.global_settings.user_schedule, sleep_dt)
+        assert "睡觉时间" in ctx_sleep
 
         # 3. 角色表单更新 corrections
         c = client.get("/api/characters/tiandou/config").json()

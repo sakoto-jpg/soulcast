@@ -112,6 +112,7 @@ async function saveGlobal() {
       quiet_hours_end: Number(globalForm.value.quiet_hours_end),
       proactive_cooldown_minutes: Number(globalForm.value.proactive_cooldown_minutes),
       recent_chat_cooldown_minutes: Number(globalForm.value.recent_chat_cooldown_minutes),
+      user_schedule: globalForm.value.user_schedule,
     }
     const res = await fetch('/api/settings/global', {
       method: 'PUT',
@@ -541,6 +542,71 @@ async function saveCharacter() {
                   />
                 </label>
               </div>
+            </section>
+
+            <section class="space-y-3 pt-2 border-t border-neutral-100">
+              <h3 class="text-xs font-semibold text-neutral-400 uppercase tracking-wider">我的作息时间点</h3>
+              <p class="text-xs text-neutral-400">
+                实时注入对话与生活引擎，让角色在饭点、睡前或你忙碌时更贴合你的节奏。
+              </p>
+              <div class="grid grid-cols-2 gap-3">
+                <label class="block">
+                  <span class="text-xs text-neutral-600">平时起床时间</span>
+                  <input
+                    v-model="globalForm.user_schedule.wake_time"
+                    type="text"
+                    placeholder="08:00"
+                    class="mt-1 w-full rounded-lg border border-neutral-200 px-3 py-1.5 text-sm focus:outline-none focus:border-emerald-400"
+                  />
+                </label>
+                <label class="block">
+                  <span class="text-xs text-neutral-600">平时睡觉时间</span>
+                  <input
+                    v-model="globalForm.user_schedule.sleep_time"
+                    type="text"
+                    placeholder="23:30"
+                    class="mt-1 w-full rounded-lg border border-neutral-200 px-3 py-1.5 text-sm focus:outline-none focus:border-emerald-400"
+                  />
+                </label>
+              </div>
+              <div class="grid grid-cols-3 gap-2.5">
+                <label class="block">
+                  <span class="text-xs text-neutral-600">早餐时段</span>
+                  <input
+                    v-model="globalForm.user_schedule.breakfast_range"
+                    type="text"
+                    placeholder="08:00-09:00"
+                    class="mt-1 w-full rounded-lg border border-neutral-200 px-2.5 py-1.5 text-xs focus:outline-none focus:border-emerald-400"
+                  />
+                </label>
+                <label class="block">
+                  <span class="text-xs text-neutral-600">午餐时段</span>
+                  <input
+                    v-model="globalForm.user_schedule.lunch_range"
+                    type="text"
+                    placeholder="12:00-13:30"
+                    class="mt-1 w-full rounded-lg border border-neutral-200 px-2.5 py-1.5 text-xs focus:outline-none focus:border-emerald-400"
+                  />
+                </label>
+                <label class="block">
+                  <span class="text-xs text-neutral-600">晚餐时段</span>
+                  <input
+                    v-model="globalForm.user_schedule.dinner_range"
+                    type="text"
+                    placeholder="18:30-20:00"
+                    class="mt-1 w-full rounded-lg border border-neutral-200 px-2.5 py-1.5 text-xs focus:outline-none focus:border-emerald-400"
+                  />
+                </label>
+              </div>
+              <label class="block">
+                <span class="text-xs text-neutral-600">作息补充备注（可选）</span>
+                <input
+                  v-model="globalForm.user_schedule.custom_notes"
+                  type="text"
+                  placeholder="例如：工作日 9:30-18:30 上班，周末喜欢睡懒觉"
+                  class="mt-1 w-full rounded-lg border border-neutral-200 px-3 py-1.5 text-xs focus:outline-none focus:border-emerald-400"
+                />
+              </label>
             </section>
 
             <section class="space-y-3 pt-2 border-t border-neutral-100">

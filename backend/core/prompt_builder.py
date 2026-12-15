@@ -110,6 +110,7 @@ def build_system_prompt(
     last_msg_at: str | None,
     today_logs: list[LifeLogOut],
     memories: list[MemoryOut],
+    user_schedule_context: str = "",
 ) -> str:
     sections: list[str] = []
 
@@ -159,6 +160,8 @@ def build_system_prompt(
     ]
     if gap_desc:
         env_lines.append(f"- 对话节奏：{gap_desc}")
+    if user_schedule_context:
+        env_lines.append(f"- {user_schedule_context}")
     sections.append("# 此时此刻（真实世界上下文）\n" + "\n".join(env_lines))
 
     # 5. 今日生活轨迹
@@ -211,6 +214,7 @@ def build_chat_messages(
     memories: list[MemoryOut],
     recent_messages: list[MessageOut],
     user_input: str,
+    user_schedule_context: str = "",
 ) -> list[dict[str, str]]:
     system_prompt = build_system_prompt(
         char=char,
@@ -219,6 +223,7 @@ def build_chat_messages(
         last_msg_at=last_msg_at,
         today_logs=today_logs,
         memories=memories,
+        user_schedule_context=user_schedule_context,
     )
     msgs: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
 

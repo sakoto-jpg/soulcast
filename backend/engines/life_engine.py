@@ -5,6 +5,7 @@ from backend.adapters.weather import WeatherAdapter
 from backend.core.character_loader import CharacterLoader
 from backend.core.proactive import ProactiveService
 from backend.core.prompt_builder import WEEKDAY_ZH, describe_period, get_now
+from backend.core.runtime_config import UserSchedule, format_user_schedule_context
 from backend.db.repository import Repository
 from backend.schemas.models import LifeLogOut
 
@@ -24,6 +25,7 @@ class LifeEngine:
         weather: WeatherAdapter,
         proactive: ProactiveService,
         broadcast: BroadcastFn,
+        get_user_schedule: Callable[[], UserSchedule] | None = None,
     ):
         self.repo = repo
         self.loader = loader
@@ -31,6 +33,7 @@ class LifeEngine:
         self.weather = weather
         self.proactive = proactive
         self.broadcast = broadcast
+        self.get_user_schedule = get_user_schedule
 
     async def tick(self, character_id: str, allow_proactive: bool = True, force_proactive: bool = False) -> LifeLogOut:
         char = self.loader.get(character_id)
@@ -49,6 +52,12 @@ class LifeEngine:
             else "（今天还没有记录，这是今天第一条）"
         )
 
+        user_sched_line = (
+            f"\n- {format_user_schedule_context(self.get_user_schedule(), now)}"
+            if self.get_user_schedule
+            else ""
+        )
+
         prompt = f"""你是「{char.meta.name}」。请以第一人称视角，结合你的人设、当前时间和天气，生成此刻正在发生的一条简短生活碎片（内部生活日志）。
 
 # 人设与作息倾向
@@ -57,7 +66,7 @@ class LifeEngine:
 
 # 当前现实环境
 - 时间：{today_str} {time_label}（{weekday}，{period}）
-- 天气：{weather_str or char.meta.location.city}
+- 天气：{weather_str or char.meta.location.city}{user_sched_line}
 
 # 今天之前发生的事
 {logs_text}

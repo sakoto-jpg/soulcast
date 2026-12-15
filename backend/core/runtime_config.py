@@ -1,9 +1,78 @@
+from datetime import datetime
 import json
+import re
 from pydantic import BaseModel, Field, model_validator
 from backend.config import Settings
 from backend.db.repository import Repository
 
 RUNTIME_SETTINGS_KEY = "runtime_global_settings"
+_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+
+
+def _to_minutes(hhmm: str) -> int | None:
+    m = _TIME_RE.match((hhmm or "").strip())
+    if not m:
+        return None
+    h, mn = int(m.group(1)), int(m.group(2))
+    if 0 <= h <= 23 and 0 <= mn <= 59:
+        return h * 60 + mn
+    return None
+
+
+def _in_range(now_min: int, range_str: str) -> bool:
+    parts = [p.strip() for p in (range_str or "").split("-")]
+    if len(parts) != 2:
+        return False
+    start = _to_minutes(parts[0])
+    end = _to_minutes(parts[1])
+    if start is None or end is None:
+        return False
+    if start <= end:
+        return start <= now_min <= end
+    return now_min >= start or now_min <= end
+
+
+class UserSchedule(BaseModel):
+    wake_time: str = "08:00"
+    breakfast_range: str = "08:00-09:00"
+    lunch_range: str = "12:00-13:30"
+    dinner_range: str = "18:30-20:00"
+    sleep_time: str = "23:30"
+    custom_notes: str = ""
+
+
+def format_user_schedule_context(schedule: UserSchedule, now: datetime) -> str:
+    """将用户作息与当前所处时段整理为简短上下文，供对话与生活引擎自然感知。"""
+    now_min = now.hour * 60 + now.minute
+    hints: list[str] = []
+
+    if _in_range(now_min, schedule.breakfast_range):
+        hints.append(f"当前正值对方平时的早餐时段（{schedule.breakfast_range}）")
+    elif _in_range(now_min, schedule.lunch_range):
+        hints.append(f"当前正值对方平时的午餐时段（{schedule.lunch_range}）")
+    elif _in_range(now_min, schedule.dinner_range):
+        hints.append(f"当前正值对方平时的晚餐时段（{schedule.dinner_range}）")
+
+    sleep_min = _to_minutes(schedule.sleep_time)
+    wake_min = _to_minutes(schedule.wake_time)
+    if sleep_min is not None:
+        # 睡前 45 分钟到凌晨 4 点视为临近/已过就寝时间
+        diff_to_sleep = sleep_min - now_min
+        if 0 <= diff_to_sleep <= 45:
+            hints.append(f"快到对方平时的睡觉时间（{schedule.sleep_time}）了")
+        elif now_min > sleep_min or (wake_min is not None and now_min < wake_min):
+            hints.append(f"已经过了对方平时的睡觉时间（{schedule.sleep_time}）")
+
+    base = (
+        f"对方平时作息：约 {schedule.wake_time} 起床，"
+        f"早餐 {schedule.breakfast_range}，午餐 {schedule.lunch_range}，"
+        f"晚餐 {schedule.dinner_range}，约 {schedule.sleep_time} 睡觉"
+    )
+    if schedule.custom_notes.strip():
+        base += f"；补充：{schedule.custom_notes.strip()}"
+    if hints:
+        base += f"。此时状态提示：{'；'.join(hints)}"
+    return base
 
 
 def mask_secret(secret: str) -> str:
@@ -39,6 +108,7 @@ class GlobalSettings(BaseModel):
     quiet_hours_end: int = Field(default=8, ge=0, le=23)
     proactive_cooldown_minutes: int = Field(default=240, ge=0, le=2880)
     recent_chat_cooldown_minutes: int = Field(default=60, ge=0, le=1440)
+    user_schedule: UserSchedule = Field(default_factory=UserSchedule)
 
     @model_validator(mode="after")
     def _validate_interval(self) -> "GlobalSettings":
@@ -88,6 +158,7 @@ class GlobalSettingsUpdate(BaseModel):
     quiet_hours_end: int = Field(ge=0, le=23)
     proactive_cooldown_minutes: int = Field(ge=0, le=2880)
     recent_chat_cooldown_minutes: int = Field(ge=0, le=1440)
+    user_schedule: UserSchedule = Field(default_factory=UserSchedule)
 
 
 class GlobalSettingsOut(BaseModel):
@@ -111,6 +182,7 @@ class GlobalSettingsOut(BaseModel):
     quiet_hours_end: int
     proactive_cooldown_minutes: int
     recent_chat_cooldown_minutes: int
+    user_schedule: UserSchedule = Field(default_factory=UserSchedule)
     next_life_runs: dict[str, str] = Field(default_factory=dict)
 
     @classmethod
@@ -137,6 +209,7 @@ class GlobalSettingsOut(BaseModel):
             quiet_hours_end=g.quiet_hours_end,
             proactive_cooldown_minutes=g.proactive_cooldown_minutes,
             recent_chat_cooldown_minutes=g.recent_chat_cooldown_minutes,
+            user_schedule=g.user_schedule,
             next_life_runs=next_life_runs or {},
         )
 

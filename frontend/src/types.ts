@@ -47,6 +47,15 @@ export interface CharacterStatus {
   corrections_count: number
 }
 
+export interface UserScheduleData {
+  wake_time: string
+  breakfast_range: string
+  lunch_range: string
+  dinner_range: string
+  sleep_time: string
+  custom_notes: string
+}
+
 export interface GlobalSettingsData {
   llm_base_url: string
   has_api_key: boolean
@@ -65,6 +74,7 @@ export interface GlobalSettingsData {
   quiet_hours_end: number
   proactive_cooldown_minutes: number
   recent_chat_cooldown_minutes: number
+  user_schedule: UserScheduleData
   next_life_runs: Record<string, string>
 }
 

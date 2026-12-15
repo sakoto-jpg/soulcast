@@ -7,6 +7,7 @@ from backend.adapters.tts_gptsovits import GPTSoVITSAdapter
 from backend.adapters.weather import WeatherAdapter
 from backend.core.character_loader import CharacterLoader
 from backend.core.prompt_builder import build_chat_messages, get_now, split_emotion_bubbles
+from backend.core.runtime_config import UserSchedule, format_user_schedule_context
 from backend.db.repository import Repository
 from backend.schemas.character import CharacterConfig
 from backend.schemas.models import MessageOut
@@ -26,6 +27,7 @@ class ChatService:
         weather: WeatherAdapter,
         broadcast: BroadcastFn,
         tts_global_enabled: bool = True,
+        get_user_schedule: Callable[[], UserSchedule] | None = None,
     ):
         self.repo = repo
         self.loader = loader
@@ -34,6 +36,7 @@ class ChatService:
         self.weather = weather
         self.broadcast = broadcast
         self.tts_global_enabled = tts_global_enabled
+        self.get_user_schedule = get_user_schedule
 
     async def is_tts_enabled(self) -> bool:
         val = await self.repo.get_state("tts_enabled")
@@ -80,6 +83,12 @@ class ChatService:
             # recent 包含刚刚插入的 user_msg，去掉最后一条避免重复
             history_before_current = [m for m in recent if m.id != user_msg.id]
 
+            user_sched_ctx = (
+                format_user_schedule_context(self.get_user_schedule(), now)
+                if self.get_user_schedule
+                else ""
+            )
+
             prompt_messages = build_chat_messages(
                 char=char,
                 now=now,
@@ -89,6 +98,7 @@ class ChatService:
                 memories=memories,
                 recent_messages=history_before_current,
                 user_input=text,
+                user_schedule_context=user_sched_ctx,
             )
 
             # 3. 调用 LLM 生成口语回复，并解析每条气泡的情绪标签
