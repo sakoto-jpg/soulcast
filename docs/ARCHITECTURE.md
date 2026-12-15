@@ -1,0 +1,66 @@
+# SoulCast 系统架构（当前实现）
+
+本文档描述 SoulCast **当前代码库已落地**的真实架构与数据流，随架构演进同步维护。
+
+## 1. 整体架构
+
+采用 **单容器单体模块化后端 + 静态托管 Vue 3 PWA 前端 + SQLite**，零外部中间件依赖。
+
+```mermaid
+flowchart LR
+    U["Web / PWA 前端 (Vue 3)"] <-->|REST + WebSocket| API["FastAPI (backend/)"]
+    API --> CS["ChatService"]
+    API --> LE["LifeEngine / MemoryEngine (APScheduler)"]
+    CS --> PB["PromptBuilder (人设+时空+生活+记忆+纠偏)"]
+    CS --> LLM["LLMAdapter (DeepSeek / OpenAI 兼容)"]
+    CS --> TTS["GPTSoVITSAdapter (alltalk 10201 / api_v2 9880)"]
+    LE --> PRO["ProactiveService (静默/冷却控制)"]
+    PRO --> Notify["NotifyAdapter (企业微信 / Apprise)"]
+    CS --> DB[("SQLite WAL + FTS5")]
+    LE --> DB
+    CL["CharacterLoader (mtime 热加载)"] --> PB
+    CL --> LE
+    W["WeatherAdapter (Open-Meteo + 30m 缓存)"] --> PB
+    W --> LE
+```
+
+## 2. 模块职责划分
+
+| 目录 / 模块 | 职责 |
+| :--- | :--- |
+| `backend/main.py` | FastAPI 应用工厂、`lifespan` 依赖装配、APScheduler 定时任务（遍历全部角色）、生产环境静态托管 `frontend/dist` |
+| `backend/api/` | `routes.py` 提供 REST 接口（角色列表、状态、历史消息、生活日志、记忆、语音开关与音频文件服务）；`ws.py` 管理活跃 WebSocket 连接与实时消息收发 |
+| `backend/core/character_loader.py` | 加载 `characters/*.yaml`，基于文件 `mtime` 自动热重载，并通过 Pydantic 校验 |
+| `backend/core/prompt_builder.py` | 动态拼装 System Prompt（人设 + 情绪张力 + 实时时空/天气 + 今日生活 + 相关记忆 + `hard_rules` + `corrections` + 情绪标签要求）与历史上下文；解析 `||` 多气泡与 `[emotion]` 标签 |
+| `backend/core/chat_service.py` | 编排用户对话：落库 → 拉取上下文 → LLM 回复 → 拆气泡逐条落库并推送 → 后台 `asyncio.create_task` 异步合成 TTS 并推送 `audio_ready` / `audio_failed` |
+| `backend/core/proactive.py` | 统一主动消息出口（供 `LifeEngine` 及未来冲浪引擎共用）：校验静默时段与冷却时间 → 落库 + WS 推送 + 异步 TTS + 无活跃客户端时企业微信提醒 |
+| `backend/engines/` | `life_engine.py` 定时生成连贯生活日志并低概率触发主动搭话；`memory_engine.py` 每日 `23:55` 提炼当天对话摘要存入 `memories` |
+| `backend/adapters/` | 外部服务隔离层：`llm.py`、`tts_gptsovits.py`、`weather.py`、`notify.py` |
+| `backend/db/` | `database.py` 负责 SQLite WAL 初始化、FTS5 `trigram` 虚表与幂等列迁移；`repository.py` 封装全部 CRUD 与记忆检索 |
+| `frontend/src/` | Vue 3 仿微信界面：多角色切换（记住上次角色 + 未读红点）、自动时间分割线、多气泡连发、语音条重试、`useAudioPlayer.ts` 顺序自动播放队列、今日动态抽屉 |
+
+## 3. 核心数据模型（SQLite）
+
+数据库位于 `data/soulcast.db`，所有业务表均按 `character_id` 严格隔离：
+
+- **`messages`**：聊天记录（`id`, `character_id`, `role`, `content`, `group_id`, `source`, `emotion`, `audio_path`, `audio_status`, `created_at`）。
+- **`life_logs`**：每日生活轨迹（`id`, `character_id`, `log_date`, `time_label`, `mood`, `activity`, `content`, `weather_snapshot`, `created_at`）。
+- **`memories`** + **`memories_fts`**：长期记忆摘要与 FTS5 `trigram` 全文索引（不支持 trigram 时自动降级为 `LIKE`）。
+- **`app_state`**：轻量 KV 状态表（存储 `tts_enabled`、`last_proactive_at:<character_id>` 等）。
+
+## 4. 关键调用链
+
+### 对话与显式情绪路由 TTS 链路
+1. 前端通过 WebSocket 发送 `{type: "send_message", content, character_id}`。
+2. `ChatService` 并发获取天气、今日 `life_logs`、FTS5 相关记忆与最近 24 条消息，经 `PromptBuilder` 组装发往 LLM。
+3. LLM 返回带 `[emotion]` 前缀与 `||` 分隔的短句；`split_emotion_bubbles` 提取 `(emotion, clean_text)`，前端仅接收并展示纯净 `clean_text`。
+4. 文本气泡按自然间隔逐条落库并通过 WebSocket 秒回；若角色已配置 TTS 且全局语音开启，后台异步调用 `GPTSoVITSAdapter`：
+   - `mode: "alltalk"`：请求 `GET /api/tts-generate-streaming?text=...&voice=...&language=zh&emotion=<emotion>`（对接 `ha-wyoming-tts:10201`），由其完成 11 档情绪参考音频路由、基准音色锚定与多音字替换，返回 MP3 缓存至 `data/audio/`。
+   - `mode: "gptsovits"`：直连裸 `api_v2.py` 的 `POST /tts`，返回 WAV/OGG/AAC。
+5. 合成完成后通过 WebSocket 推送 `audio_ready`；前端 `useAudioPlayer` 在开启「自动播」时按消息 ID 升序排入播放队列，避免多气泡语音重叠。
+
+## 5. 部署架构
+
+- **单容器部署**：`Dockerfile` 使用多阶段构建（`node:20-alpine` 编译前端 → `python:3.11-slim` 运行 Uvicorn 并托管 `frontend/dist`）。
+- **持久化挂载**：`./data:/app/data`（数据库与音频缓存）、`./characters:/app/characters`（热加载角色配置）。
+- **宿主机互通**：`docker-compose.yml` 配置 `host.docker.internal:host-gateway`，支持容器访问宿主机或同局域网的 GPT-SoVITS / Wyoming TTS 服务。
