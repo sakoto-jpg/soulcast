@@ -199,7 +199,12 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
         async def serve_spa(full_path: str):
             target = frontend_dist / full_path
             if full_path and target.exists() and target.is_file():
-                return FileResponse(target)
+                headers = (
+                    {"Cache-Control": "no-cache"}
+                    if full_path in ("sw.js", "manifest.json")
+                    else None
+                )
+                return FileResponse(target, headers=headers)
             return FileResponse(frontend_dist / "index.html")
 
     return app

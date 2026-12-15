@@ -40,6 +40,10 @@ class CharacterSummaryOut(BaseModel):
     name: str
     avatar: str
     tts_configured: bool
+    last_message: str = ""
+    last_message_at: str = ""
+    activity: str = "在线中"
+    mood: str = ""
 
 
 class CharacterStatusOut(BaseModel):

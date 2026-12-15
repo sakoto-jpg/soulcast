@@ -55,16 +55,23 @@ async def health() -> dict[str, str]:
 @router.get("/characters", response_model=list[CharacterSummaryOut])
 async def list_characters(request: Request) -> list[CharacterSummaryOut]:
     loader = request.app.state.loader
+    repo = request.app.state.repo
     items: list[CharacterSummaryOut] = []
     for cid in loader.list_ids():
         try:
             char = loader.get(cid)
+            last_msg = await repo.get_last_message(cid)
+            latest_log = await repo.get_latest_life_log(cid)
             items.append(
                 CharacterSummaryOut(
                     id=char.meta.id,
                     name=char.meta.name,
                     avatar=char.meta.avatar,
                     tts_configured=char.tts.is_configured(),
+                    last_message=last_msg.content if last_msg else "",
+                    last_message_at=last_msg.created_at if last_msg else "",
+                    activity=latest_log.activity if latest_log else "在线中",
+                    mood=latest_log.mood if latest_log else "",
                 )
             )
         except Exception:

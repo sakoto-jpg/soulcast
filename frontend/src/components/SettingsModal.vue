@@ -187,13 +187,14 @@ async function saveCharacter() {
         class="relative z-10 w-full h-full sm:h-auto sm:max-h-[88vh] sm:max-w-xl bg-white sm:rounded-2xl shadow-2xl flex flex-col overflow-hidden"
       >
         <!-- 顶部标题与 Tab -->
-        <div class="px-5 pt-4 pb-3 border-b border-neutral-100 shrink-0">
+        <div class="safe-top border-b border-neutral-100 shrink-0">
+          <div class="px-5 pt-4 pb-3">
           <div class="flex items-center justify-between">
             <h2 class="font-semibold text-neutral-900 text-base">设置中心</h2>
             <button
               type="button"
               @click="emit('close')"
-              class="w-8 h-8 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 flex items-center justify-center"
+              class="w-9 h-9 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 flex items-center justify-center"
             >
               ✕
             </button>
@@ -224,6 +225,7 @@ async function saveCharacter() {
             >
               全局系统设置
             </button>
+          </div>
           </div>
         </div>
 
@@ -299,7 +301,7 @@ async function saveCharacter() {
                     class="mt-1 w-full rounded-lg border border-neutral-200 px-3 py-1.5 text-sm focus:outline-none focus:border-emerald-400"
                   />
                 </label>
-                <div class="grid grid-cols-3 gap-2.5">
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <label class="block">
                     <span class="text-xs text-neutral-600">城市</span>
                     <input
@@ -593,8 +595,8 @@ async function saveCharacter() {
                   全局语音总开关
                 </label>
               </div>
-              <div class="grid grid-cols-3 gap-2.5">
-                <label class="block col-span-2">
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <label class="block sm:col-span-2">
                   <span class="text-xs text-neutral-600">TTS 服务地址</span>
                   <input
                     v-model="globalForm.tts_base_url"
@@ -636,22 +638,24 @@ async function saveCharacter() {
         </div>
 
         <!-- 底部保存栏 -->
-        <div class="px-5 py-3 border-t border-neutral-100 bg-neutral-50/70 flex justify-end gap-2 shrink-0">
-          <button
-            type="button"
-            @click="emit('close')"
-            class="px-4 py-2 rounded-xl text-xs font-medium bg-white text-neutral-600 border border-neutral-200 hover:bg-neutral-100 transition"
-          >
-            关闭
-          </button>
-          <button
-            type="button"
-            :disabled="saving || loading"
-            @click="activeTab === 'character' ? saveCharacter() : saveGlobal()"
-            class="px-4 py-2 rounded-xl text-xs font-medium bg-emerald-500 text-white hover:bg-emerald-600 disabled:opacity-50 transition"
-          >
-            {{ saving ? '保存中...' : activeTab === 'character' ? '保存角色设置' : '保存全局设置' }}
-          </button>
+        <div class="safe-bottom border-t border-neutral-100 bg-neutral-50/70 shrink-0">
+          <div class="px-5 py-3 flex justify-end gap-2">
+            <button
+              type="button"
+              @click="emit('close')"
+              class="px-4 py-2.5 sm:py-2 rounded-xl text-xs font-medium bg-white text-neutral-600 border border-neutral-200 hover:bg-neutral-100 transition"
+            >
+              关闭
+            </button>
+            <button
+              type="button"
+              :disabled="saving || loading"
+              @click="activeTab === 'character' ? saveCharacter() : saveGlobal()"
+              class="px-4 py-2.5 sm:py-2 rounded-xl text-xs font-medium bg-emerald-500 text-white hover:bg-emerald-600 disabled:opacity-50 transition"
+            >
+              {{ saving ? '保存中...' : activeTab === 'character' ? '保存角色设置' : '保存全局设置' }}
+            </button>
+          </div>
         </div>
       </div>
     </div>

@@ -25,7 +25,7 @@ const emit = defineEmits<{
 
     <!-- 用户消息（右侧） -->
     <div v-if="message.role === 'user'" class="flex justify-end items-start gap-2.5 mb-3">
-      <div class="max-w-[78%] flex flex-col items-end">
+      <div class="max-w-[78%] md:max-w-[620px] flex flex-col items-end">
         <div
           class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-wechat-bubble text-neutral-900 text-[15px] leading-relaxed whitespace-pre-wrap break-words shadow-xs"
         >
@@ -53,7 +53,7 @@ const emit = defineEmits<{
         {{ avatarText }}
       </div>
 
-      <div class="max-w-[78%] flex flex-col items-start">
+      <div class="max-w-[78%] md:max-w-[620px] flex flex-col items-start">
         <span
           v-if="message.source !== 'chat'"
           class="text-[10px] text-emerald-600 mb-0.5 ml-1"

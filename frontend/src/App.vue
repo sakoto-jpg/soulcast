@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import ChatHeader from './components/ChatHeader.vue'
+import ContactSidebar from './components/ContactSidebar.vue'
 import InputBar from './components/InputBar.vue'
 import LifeDrawer from './components/LifeDrawer.vue'
 import MessageBubble from './components/MessageBubble.vue'
@@ -11,11 +12,11 @@ import type { CharacterStatus, CharacterSummary, LifeLogItem, MessageItem, WSEve
 
 const STORAGE_CHAR_KEY = 'soulcast_active_character'
 
-const { autoPlay, enqueueAutoPlay, toggleAutoPlay } = useAudioPlayer()
+const { autoPlay, enqueueAutoPlay, toggleAutoPlay, unlockAudio } = useAudioPlayer()
 
 const characters = ref<CharacterSummary[]>([])
 const activeCharacterId = ref<string>(localStorage.getItem(STORAGE_CHAR_KEY) || '')
-const unreadIds = ref<string[]>([])
+const unreadCounts = ref<Record<string, number>>({})
 const status = ref<CharacterStatus | null>(null)
 const messages = ref<MessageItem[]>([])
 const lifeLogs = ref<LifeLogItem[]>([])
@@ -26,6 +27,18 @@ const triggeringLife = ref(false)
 const errorBanner = ref('')
 const listRef = ref<HTMLElement | null>(null)
 
+// 移动端两级视图：默认直接进入上次聊天页（左上角可返回好友列表）
+const mobileView = ref<'list' | 'chat'>('chat')
+const isDesktop = ref(typeof window !== 'undefined' ? window.innerWidth >= 768 : true)
+const viewportHeight = ref<string>('')
+
+const otherUnreadCount = computed(() => {
+  const cur = activeCharacterId.value
+  return Object.entries(unreadCounts.value).reduce((sum, [cid, count]) => {
+    return cid === cur ? sum : sum + count
+  }, 0)
+})
+
 function scrollToBottom(smooth = false) {
   nextTick(() => {
     if (!listRef.value) return
@@ -34,6 +47,13 @@ function scrollToBottom(smooth = false) {
       behavior: smooth ? 'smooth' : 'auto',
     })
   })
+}
+
+function updateCharacterPreview(characterId: string, patch: Partial<CharacterSummary>) {
+  const target = characters.value.find((c) => c.id === characterId)
+  if (target) {
+    Object.assign(target, patch)
+  }
 }
 
 function upsertMessage(msg: MessageItem) {
@@ -74,13 +94,22 @@ function getTimeDivider(index: number): string | null {
 
 function handleWsEvent(event: WSEvent) {
   const currentId = activeCharacterId.value || status.value?.id || ''
+  const viewingChat = isDesktop.value || mobileView.value === 'chat'
 
   if (event.type === 'message' && event.data) {
     const msg = event.data as MessageItem
+    updateCharacterPreview(msg.character_id, {
+      last_message: msg.content,
+      last_message_at: msg.created_at,
+    })
+
     if (!currentId || msg.character_id === currentId) {
       upsertMessage(msg)
-    } else if (msg.role === 'assistant' && !unreadIds.value.includes(msg.character_id)) {
-      unreadIds.value.push(msg.character_id)
+      if (!viewingChat && msg.role === 'assistant') {
+        unreadCounts.value[msg.character_id] = (unreadCounts.value[msg.character_id] || 0) + 1
+      }
+    } else if (msg.role === 'assistant') {
+      unreadCounts.value[msg.character_id] = (unreadCounts.value[msg.character_id] || 0) + 1
     }
   } else if (
     (event.type === 'audio_ready' || event.type === 'audio_failed' || event.type === 'audio_pending') &&
@@ -100,6 +129,10 @@ function handleWsEvent(event: WSEvent) {
     }
   } else if (event.type === 'life_log' && event.data) {
     const log = event.data as LifeLogItem
+    updateCharacterPreview(log.character_id, {
+      activity: log.activity,
+      mood: log.mood,
+    })
     if (!currentId || log.character_id === currentId) {
       if (!lifeLogs.value.some((l) => l.id === log.id)) {
         lifeLogs.value.push(log)
@@ -120,9 +153,23 @@ function handleWsEvent(event: WSEvent) {
   }
 }
 
-const { connected, sendMessage } = useWebSocket(handleWsEvent)
+async function syncAfterReconnect() {
+  try {
+    const charsRes = await fetch('/api/characters')
+    if (charsRes.ok) {
+      characters.value = await charsRes.json()
+    }
+    if (activeCharacterId.value) {
+      await loadCharacterData(activeCharacterId.value, false)
+    }
+  } catch {
+    // 忽略重连同步时的瞬时网络错误
+  }
+}
 
-async function loadCharacterData(characterId?: string) {
+const { connected, online, sendMessage } = useWebSocket(handleWsEvent, syncAfterReconnect)
+
+async function loadCharacterData(characterId?: string, resetScroll = true) {
   const qs = characterId ? `?character_id=${encodeURIComponent(characterId)}` : ''
   const msgQs = characterId
     ? `?character_id=${encodeURIComponent(characterId)}&limit=60`
@@ -137,13 +184,17 @@ async function loadCharacterData(characterId?: string) {
     if (status.value?.id) {
       activeCharacterId.value = status.value.id
       localStorage.setItem(STORAGE_CHAR_KEY, status.value.id)
-      unreadIds.value = unreadIds.value.filter((id) => id !== status.value?.id)
+      if (isDesktop.value || mobileView.value === 'chat') {
+        delete unreadCounts.value[status.value.id]
+      }
     }
   }
   if (msgRes.ok) messages.value = await msgRes.json()
   if (lifeRes.ok) lifeLogs.value = await lifeRes.json()
   typing.value = false
-  scrollToBottom(false)
+  if (resetScroll) {
+    scrollToBottom(false)
+  }
 }
 
 async function loadInitialData() {
@@ -154,6 +205,10 @@ async function loadInitialData() {
     }
     const saved = activeCharacterId.value
     const validSaved = saved && characters.value.some((c) => c.id === saved) ? saved : undefined
+    if (characters.value.length === 0) {
+      mobileView.value = 'list'
+      return
+    }
     await loadCharacterData(validSaved)
   } catch {
     errorBanner.value = '加载初始化数据失败，请检查后端服务是否运行'
@@ -161,9 +216,18 @@ async function loadInitialData() {
 }
 
 async function handleSelectCharacter(characterId: string) {
-  if (characterId === activeCharacterId.value) return
   errorBanner.value = ''
+  delete unreadCounts.value[characterId]
+  mobileView.value = 'chat'
+  if (characterId === activeCharacterId.value && status.value?.id === characterId) {
+    scrollToBottom(false)
+    return
+  }
   await loadCharacterData(characterId)
+}
+
+function handleBackToList() {
+  mobileView.value = 'list'
 }
 
 async function handleSettingsSaved() {
@@ -175,6 +239,7 @@ async function handleSettingsSaved() {
 }
 
 async function handleSend(text: string) {
+  unlockAudio()
   errorBanner.value = ''
   const sentViaWs = sendMessage(text, status.value?.id)
   if (!sentViaWs) {
@@ -211,6 +276,7 @@ async function handleToggleTts() {
 }
 
 async function handleRetryTts(messageId: number) {
+  unlockAudio()
   await fetch(`/api/messages/${messageId}/retry-tts`, { method: 'POST' })
 }
 
@@ -236,27 +302,80 @@ async function handleTriggerLife(forceProactive: boolean) {
   }
 }
 
-onMounted(loadInitialData)
+function updateViewportMetrics() {
+  isDesktop.value = window.innerWidth >= 768
+  const vv = window.visualViewport
+  if (vv && !isDesktop.value) {
+    viewportHeight.value = `${Math.round(vv.height)}px`
+    // 软键盘弹出导致可视区变小时，自动滚动消息到底部
+    if (vv.height < window.innerHeight * 0.85) {
+      scrollToBottom(false)
+    }
+  } else {
+    viewportHeight.value = ''
+  }
+}
+
+onMounted(() => {
+  loadInitialData()
+  updateViewportMetrics()
+  window.addEventListener('resize', updateViewportMetrics)
+  window.visualViewport?.addEventListener('resize', updateViewportMetrics)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('resize', updateViewportMetrics)
+  window.visualViewport?.removeEventListener('resize', updateViewportMetrics)
+})
 </script>
 
 <template>
-  <div class="h-full w-full flex items-center justify-center sm:p-4 bg-neutral-200">
+  <div
+    class="w-full h-[100dvh] flex overflow-hidden bg-wechat-bg"
+    :style="viewportHeight ? { height: viewportHeight } : undefined"
+  >
+    <!-- 左侧好友列表：PC 常驻，手机端在 mobileView === 'list' 时全屏显示 -->
+    <div
+      class="w-full md:w-auto md:flex shrink-0 h-full"
+      :class="mobileView === 'list' ? 'flex' : 'hidden md:flex'"
+    >
+      <ContactSidebar
+        :characters="characters"
+        :active-character-id="activeCharacterId"
+        :unread-counts="unreadCounts"
+        :connected="connected"
+        :online="online"
+        @select="handleSelectCharacter"
+        @open-settings="settingsOpen = true"
+      />
+    </div>
+
+    <!-- 右侧主聊天区：PC 宽屏铺满剩余空间，手机端在 mobileView === 'chat' 时全屏显示 -->
     <main
-      class="w-full h-full sm:max-w-[520px] sm:h-[92vh] sm:rounded-2xl sm:shadow-xl sm:border sm:border-neutral-300/70 bg-wechat-bg flex flex-col overflow-hidden"
+      class="flex-1 min-w-0 h-full bg-wechat-bg flex-col overflow-hidden"
+      :class="mobileView === 'chat' ? 'flex' : 'hidden md:flex'"
     >
       <ChatHeader
         :status="status"
-        :characters="characters"
-        :unread-ids="unreadIds"
+        :other-unread-count="otherUnreadCount"
         :typing="typing"
         :connected="connected"
         :auto-play="autoPlay"
+        @back="handleBackToList"
         @toggle-tts="handleToggleTts"
         @toggle-auto-play="toggleAutoPlay"
         @open-life="drawerOpen = true"
         @open-settings="settingsOpen = true"
-        @select-character="handleSelectCharacter"
       />
+
+      <!-- 断网提示条 -->
+      <div
+        v-if="!online"
+        class="px-4 py-1.5 text-xs bg-amber-50 text-amber-800 border-b border-amber-200/80 flex items-center justify-center gap-1.5 shrink-0"
+      >
+        <span class="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
+        当前网络已断开，恢复后将自动重连
+      </div>
 
       <div
         v-if="errorBanner"
@@ -265,10 +384,10 @@ onMounted(loadInitialData)
         {{ errorBanner }}
       </div>
 
-      <section ref="listRef" class="flex-1 overflow-y-auto px-3.5 py-3">
+      <section ref="listRef" class="flex-1 overflow-y-auto px-3.5 md:px-6 py-3 md:py-4">
         <div
           v-if="messages.length === 0"
-          class="h-full flex flex-col items-center justify-center text-neutral-400 text-sm select-none"
+          class="h-full flex flex-col items-center justify-center text-neutral-400 text-sm select-none text-center px-6"
         >
           <p class="text-neutral-500 font-medium">{{ status?.name || 'SoulCast' }}</p>
           <p class="text-xs mt-1">发句话打个招呼吧，或者点右上角看看她今天在干嘛</p>
@@ -285,24 +404,24 @@ onMounted(loadInitialData)
         />
       </section>
 
-      <InputBar :disabled="false" @send="handleSend" />
-
-      <LifeDrawer
-        :open="drawerOpen"
-        :logs="lifeLogs"
-        :triggering="triggeringLife"
-        :character-name="status?.name || '她'"
-        @close="drawerOpen = false"
-        @trigger-life="handleTriggerLife"
-      />
-
-      <SettingsModal
-        :open="settingsOpen"
-        :character-id="activeCharacterId || status?.id || 'tiandou'"
-        :character-name="status?.name || '角色'"
-        @close="settingsOpen = false"
-        @saved="handleSettingsSaved"
-      />
+      <InputBar :disabled="false" @send="handleSend" @focus="scrollToBottom(false)" />
     </main>
+
+    <LifeDrawer
+      :open="drawerOpen"
+      :logs="lifeLogs"
+      :triggering="triggeringLife"
+      :character-name="status?.name || '她'"
+      @close="drawerOpen = false"
+      @trigger-life="handleTriggerLife"
+    />
+
+    <SettingsModal
+      :open="settingsOpen"
+      :character-id="activeCharacterId || status?.id || 'tiandou'"
+      :character-name="status?.name || '角色'"
+      @close="settingsOpen = false"
+      @saved="handleSettingsSaved"
+    />
   </div>
 </template>

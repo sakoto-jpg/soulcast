@@ -28,6 +28,10 @@ export interface CharacterSummary {
   name: string
   avatar: string
   tts_configured: boolean
+  last_message?: string
+  last_message_at?: string
+  activity?: string
+  mood?: string
 }
 
 export interface CharacterStatus {

@@ -20,7 +20,8 @@ const emit = defineEmits<{
       <div class="fixed inset-0 bg-black/30 backdrop-blur-[1px]" @click="emit('close')" />
 
       <aside class="relative w-full max-w-sm bg-white h-full shadow-2xl flex flex-col z-10">
-        <div class="flex items-center justify-between px-4 py-3.5 border-b border-neutral-100">
+        <div class="safe-top border-b border-neutral-100 shrink-0">
+          <div class="flex items-center justify-between px-4 py-3.5">
           <div>
             <h2 class="font-semibold text-neutral-900 text-base">{{ characterName }}的今日动态</h2>
             <p class="text-xs text-neutral-400 mt-0.5">后台生活引擎实时生成，聊天时会自然带入</p>
@@ -28,10 +29,11 @@ const emit = defineEmits<{
           <button
             type="button"
             @click="emit('close')"
-            class="w-8 h-8 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 flex items-center justify-center"
+            class="w-9 h-9 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 flex items-center justify-center"
           >
             ✕
           </button>
+          </div>
         </div>
 
         <div class="flex-1 overflow-y-auto p-4 space-y-3">
@@ -58,24 +60,26 @@ const emit = defineEmits<{
           </div>
         </div>
 
-        <div class="p-3 border-t border-neutral-100 bg-neutral-50/70 flex gap-2">
-          <button
-            type="button"
-            :disabled="triggering"
-            @click="emit('triggerLife', false)"
-            class="flex-1 py-2 px-3 rounded-xl text-xs font-medium bg-emerald-500 text-white hover:bg-emerald-600 disabled:opacity-50 transition"
-          >
-            {{ triggering ? '生成中...' : '生成一条生活碎片' }}
-          </button>
-          <button
-            type="button"
-            :disabled="triggering"
-            @click="emit('triggerLife', true)"
-            class="py-2 px-3 rounded-xl text-xs font-medium bg-white text-neutral-700 border border-neutral-200 hover:bg-neutral-100 disabled:opacity-50 transition"
-            title="强制附带一次主动找你聊天测试"
-          >
-            测试主动搭话
-          </button>
+        <div class="safe-bottom border-t border-neutral-100 bg-neutral-50/70 shrink-0">
+          <div class="p-3 flex gap-2">
+            <button
+              type="button"
+              :disabled="triggering"
+              @click="emit('triggerLife', false)"
+              class="flex-1 py-2.5 px-3 rounded-xl text-xs font-medium bg-emerald-500 text-white hover:bg-emerald-600 disabled:opacity-50 transition"
+            >
+              {{ triggering ? '生成中...' : '生成一条生活碎片' }}
+            </button>
+            <button
+              type="button"
+              :disabled="triggering"
+              @click="emit('triggerLife', true)"
+              class="py-2.5 px-3 rounded-xl text-xs font-medium bg-white text-neutral-700 border border-neutral-200 hover:bg-neutral-100 disabled:opacity-50 transition"
+              title="强制附带一次主动找你聊天测试"
+            >
+              测试主动搭话
+            </button>
+          </div>
         </div>
       </aside>
     </div>
