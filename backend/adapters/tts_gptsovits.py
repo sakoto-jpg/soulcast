@@ -1,3 +1,5 @@
+import asyncio
+from collections.abc import AsyncIterator
 import logging
 import re
 from pathlib import Path
@@ -28,6 +30,64 @@ class GPTSoVITSAdapter:
         self.base_url = base_url.rstrip("/")
         self.audio_dir = audio_dir
         self.timeout_seconds = timeout_seconds
+        self._stream_locks: dict[int, asyncio.Lock] = {}
+
+    def get_cached_path(self, message_id: int, ext: str = "mp3") -> Path:
+        return self.audio_dir / f"msg_{message_id}.{ext.lstrip('.')}"
+
+    async def stream_and_cache(
+        self,
+        message_id: int,
+        text: str,
+        tts_cfg: TTSConfig,
+        emotion: str = "",
+    ) -> AsyncIterator[bytes]:
+        """AllTalk 模式下边从 10201 流式读取 MP3 chunk 边 yield 给前端，同时落盘缓存。"""
+        cleaned = clean_text_for_tts(text)
+        if not cleaned or not tts_cfg.is_configured():
+            return
+
+        ext = "mp3"
+        final_path = self.get_cached_path(message_id, ext)
+        lock = self._stream_locks.setdefault(message_id, asyncio.Lock())
+
+        async with lock:
+            if final_path.exists() and final_path.stat().st_size > 0:
+                data = final_path.read_bytes()
+                for offset in range(0, len(data), 16384):
+                    yield data[offset : offset + 16384]
+                return
+
+            url = f"{self.base_url}/api/tts-generate-streaming"
+            params = {
+                "text": cleaned,
+                "voice": tts_cfg.voice,
+                "language": tts_cfg.text_lang or "zh",
+            }
+            if emotion:
+                params["emotion"] = emotion
+
+            self.audio_dir.mkdir(parents=True, exist_ok=True)
+            part_path = self.audio_dir / f"msg_{message_id}.{ext}.part"
+            total_written = 0
+            try:
+                with part_path.open("wb") as f:
+                    async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                        async with client.stream("GET", url, params=params) as resp:
+                            resp.raise_for_status()
+                            async for chunk in resp.aiter_bytes(chunk_size=4096):
+                                if not chunk:
+                                    continue
+                                f.write(chunk)
+                                total_written += len(chunk)
+                                yield chunk
+                if total_written > 0:
+                    part_path.replace(final_path)
+                else:
+                    part_path.unlink(missing_ok=True)
+            except Exception:
+                part_path.unlink(missing_ok=True)
+                raise
 
     async def synthesize(
         self,

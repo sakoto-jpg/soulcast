@@ -54,14 +54,14 @@ flowchart LR
 
 ## 4. 关键调用链
 
-### 对话与显式情绪路由 TTS 链路
+### 对话与端到端流式情绪路由 TTS 链路
 1. 前端通过 WebSocket 发送 `{type: "send_message", content, character_id}`。
-2. `ChatService` 并发获取天气、今日 `life_logs`、FTS5 相关记忆与最近 24 条消息，经 `PromptBuilder` 组装发往 LLM。
-3. LLM 返回带 `[emotion]` 前缀与 `||` 分隔的短句；`split_emotion_bubbles` 提取 `(emotion, clean_text)`，前端仅接收并展示纯净 `clean_text`。
-4. 文本气泡按自然间隔逐条落库并通过 WebSocket 秒回；若角色已配置 TTS 且全局语音开启，后台异步调用 `GPTSoVITSAdapter`：
-   - `mode: "alltalk"`：请求 `GET /api/tts-generate-streaming?text=...&voice=...&language=zh&emotion=<emotion>`（对接 `ha-wyoming-tts:10201`），由其完成 11 档情绪参考音频路由、基准音色锚定与多音字替换，返回 MP3 缓存至 `data/audio/`。
-   - `mode: "gptsovits"`：直连裸 `api_v2.py` 的 `POST /tts`，返回 WAV/OGG/AAC。
-5. 合成完成后通过 WebSocket 推送 `audio_ready`；前端 `useAudioPlayer` 在开启「自动播」时按消息 ID 升序排入播放队列，避免多气泡语音重叠。
+2. `ChatService` 并发获取天气、今日 `life_logs`、FTS5 相关记忆与最近 24 条消息，经 `PromptBuilder` 组装后调用 `LLMAdapter.chat_stream()`（`stream=True`）。
+3. 流式输出每遇到 `||` 分隔符即刻拆出一条完整气泡，由 `split_emotion_bubbles` 剥离 `[emotion]` 标签并落库、立即通过 WebSocket 推送纯净 `clean_text` 到前端（不等待后续气泡生成完毕）。
+4. 音频下发按角色 `tts.mode` 分路：
+   - `mode: "alltalk"`（默认流式）：气泡落库时直接附带流式代理地址 `audio_url = "/api/audio/stream/{msg_id}"`。前端收到气泡即刻排队发起播放，后端 `GET /api/audio/stream/{msg_id}` 实时从 `ha-wyoming-tts:10201`（支持长句按逗号早切与单情绪多参考音频随机抽取）读取 MP3 chunk 边转发给浏览器起播、边落盘至 `data/audio/msg_{msg_id}.mp3` 缓存，后续回听直接命中本地缓存。
+   - `mode: "gptsovits"`：后台异步请求裸 `api_v2.py` 的 `POST /tts` 落盘后推送 `audio_ready`。
+5. 前端 `useAudioPlayer.ts` 在播放音频时通过 Web Audio API (`AnalyserNode`) 实时采样音量包络（`lipSyncVolume`）与当前情绪（`activeEmotion`），并通过 `onAudioFrame` 订阅钩子对外暴露，供后续 VRM 3D 口型（LipSync）与面部表情同步直接复用。
 
 ## 5. 部署架构
 

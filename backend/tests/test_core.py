@@ -68,10 +68,16 @@ def test_split_bubbles_and_tts_clean():
     bubbles = split_bubbles("*歪头* [pouting]哪有！||[shy]我才刚醒没多久||别乱说")
     assert bubbles == ["哪有！", "我才刚醒没多久", "别乱说"]
     emo_bubbles = split_emotion_bubbles(
-        "[pouting]哪有！||[shy]我才刚醒没多久||[unknown]随便说说",
-        allowed_emotions={"pouting", "shy", "happy"},
+        "[pouting]哪有！||[shy]我才刚醒没多久||[whisper]慢慢呼吸||[whisper]晚安做个好梦",
+        allowed_emotions={"pouting", "shy", "whisper"},
+        max_bubbles=3,
     )
-    assert emo_bubbles == [("pouting", "哪有！"), ("shy", "我才刚醒没多久"), ("shy", "随便说说")]
+    assert emo_bubbles == [
+        ("pouting", "哪有！"),
+        ("shy", "我才刚醒没多久"),
+        ("whisper", "慢慢呼吸 晚安做个好梦"),
+    ]
+    assert all("[" not in text for _, text in emo_bubbles)
     assert clean_text_for_tts("快看这个 https://b23.tv/abc 笑死我了") == "快看这个 笑死我了"
     assert clean_text_for_tts("https://b23.tv/abc") == ""
 
@@ -172,14 +178,9 @@ async def test_chat_life_proactive_and_memory_pipeline(tmp_path: Path):
     assert replies[1].content == "我才刚醒没多久"
     assert replies[1].emotion == "shy"
 
-    # 等待异步 TTS 任务完成
-    await asyncio.sleep(0.1)
-    updated = await repo.get_message(replies[0].id)
-    assert updated is not None
-    assert updated.audio_status == "ready"
-    assert updated.audio_url == f"/api/audio/msg_{replies[0].id}.wav"
-    assert any(c[1] == "哪有！" and c[2] == "pouting" for c in tts.calls)
-    assert any(c[1] == "我才刚醒没多久" and c[2] == "shy" for c in tts.calls)
+    # 验证 alltalk 模式下直接返回流式音频代理地址，支持边播边缓存
+    assert replies[0].audio_status == "ready"
+    assert replies[0].audio_url == f"/api/audio/stream/{replies[0].id}"
 
     # 验证 System Prompt 包含了红线、纠偏、天气和今日生活碎片
     sys_prompt = llm.last_messages[0]["content"]

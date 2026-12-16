@@ -105,6 +105,9 @@ function handleWsEvent(event: WSEvent) {
 
     if (!currentId || msg.character_id === currentId) {
       upsertMessage(msg)
+      if (msg.role === 'assistant' && msg.audio_status === 'ready' && msg.audio_url) {
+        enqueueAutoPlay(msg.id, msg.audio_url, msg.emotion || '')
+      }
       if (!viewingChat && msg.role === 'assistant') {
         unreadCounts.value[msg.character_id] = (unreadCounts.value[msg.character_id] || 0) + 1
       }
@@ -119,7 +122,7 @@ function handleWsEvent(event: WSEvent) {
     if (!currentId || updated.character_id === currentId) {
       upsertMessage(updated)
       if (event.type === 'audio_ready' && updated.audio_status === 'ready' && updated.audio_url) {
-        enqueueAutoPlay(updated.id, updated.audio_url)
+        enqueueAutoPlay(updated.id, updated.audio_url, updated.emotion || '')
       }
     }
   } else if (event.type === 'typing' && event.data) {

@@ -54,6 +54,7 @@ def format_time_gap(last_iso: str | None, now: datetime) -> str:
 
 
 _LEADING_EMOTION_RE = re.compile(r"^\s*[\[\【]([a-zA-Z0-9_-]{2,24})[\]\】]\s*")
+_ANY_EMOTION_TAG_RE = re.compile(r"[\[\【]([a-zA-Z0-9_-]{2,24})[\]\】]")
 
 
 def split_bubbles(raw_text: str, max_bubbles: int = 3) -> list[str]:
@@ -66,7 +67,7 @@ def split_emotion_bubbles(
     allowed_emotions: set[str] | None = None,
     max_bubbles: int = 3,
 ) -> list[tuple[str, str]]:
-    """按 || 或换行拆气泡，提取每条气泡开头的 [emotion] 标签并返回 (emotion, clean_text) 列表。"""
+    """按 || 或换行拆气泡，提取每条气泡的情绪标签并彻底剥离所有 [emotion] 标记。"""
     text = raw_text.strip()
     text = re.sub(r"\*[^*\n]{1,30}\*", "", text).strip()
     if "||" in text:
@@ -77,30 +78,35 @@ def split_emotion_bubbles(
     if not raw_parts:
         return [("", raw_text.strip() or "嗯？")]
 
-    if len(raw_parts) > max_bubbles:
-        head = raw_parts[: max_bubbles - 1]
-        tail = " ".join(raw_parts[max_bubbles - 1 :])
-        raw_parts = head + [tail]
-
-    results: list[tuple[str, str]] = []
+    # 先逐段解析并彻底剥离所有位置的情绪标签，再按 max_bubbles 合并，避免合并后句中露出 [emotion]
+    parsed_parts: list[tuple[str, str]] = []
     last_emo = ""
     for part in raw_parts:
         emo = ""
-        cleaned = part
         m = _LEADING_EMOTION_RE.match(part)
         if m:
             candidate = m.group(1).strip().lower()
-            cleaned = part[m.end() :].strip()
             if allowed_emotions is None or candidate in allowed_emotions:
                 emo = candidate
                 last_emo = candidate
-        # 若后续气泡忘了标情绪，继承上一条气泡情绪
+        # 彻底清除该段内任意位置的 [emotion] / 【emotion】 标记
+        cleaned = _ANY_EMOTION_TAG_RE.sub("", part)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
         if not emo and last_emo:
             emo = last_emo
         if cleaned:
-            results.append((emo, cleaned))
+            parsed_parts.append((emo, cleaned))
 
-    return results or [("", "嗯？")]
+    if not parsed_parts:
+        return [("", "嗯？")]
+
+    if len(parsed_parts) > max_bubbles:
+        head = parsed_parts[: max_bubbles - 1]
+        tail_emo = parsed_parts[max_bubbles - 1][0]
+        tail_text = " ".join(t for _, t in parsed_parts[max_bubbles - 1 :])
+        parsed_parts = head + [(tail_emo, tail_text)]
+
+    return parsed_parts
 
 
 def build_system_prompt(

@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ValidationError
 import yaml
 from backend.core.prompt_builder import get_now
@@ -245,6 +245,53 @@ async def update_character_config(
         raise HTTPException(status_code=400, detail=f"配置格式校验失败：{exc}") from exc
 
     return {"config": saved.model_dump(), "raw_yaml": loader.read_raw_yaml(character_id)}
+
+
+@router.get("/audio/stream/{message_id}")
+async def stream_audio(request: Request, message_id: int):
+    repo = request.app.state.repo
+    loader = request.app.state.loader
+    tts = request.app.state.tts
+
+    msg = await repo.get_message(message_id)
+    if not msg or msg.role != "assistant":
+        raise HTTPException(status_code=404, detail="Message not found")
+
+    cached_path: Path = tts.get_cached_path(message_id, "mp3")
+    if cached_path.exists() and cached_path.stat().st_size > 0:
+        return FileResponse(cached_path, media_type="audio/mpeg")
+
+    char = loader.get(msg.character_id)
+    if not char.tts.is_configured():
+        raise HTTPException(status_code=400, detail="TTS not configured for this character")
+
+    if char.tts.mode != "alltalk":
+        filename = await tts.synthesize(msg.id, msg.content, char.tts, emotion=msg.emotion)
+        if not filename:
+            raise HTTPException(status_code=404, detail="Empty audio")
+        await repo.update_message_audio(msg.id, "ready", filename)
+        return FileResponse(request.app.state.settings.audio_dir / filename)
+
+    async def _gen():
+        got_any = False
+        try:
+            async for chunk in tts.stream_and_cache(msg.id, msg.content, char.tts, emotion=msg.emotion):
+                got_any = True
+                yield chunk
+            if got_any and cached_path.exists():
+                await repo.update_message_audio(msg.id, "ready", cached_path.name)
+        except Exception:
+            await repo.update_message_audio(msg.id, "failed")
+            raise
+
+    return StreamingResponse(
+        _gen(),
+        media_type="audio/mpeg",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/audio/{filename}")

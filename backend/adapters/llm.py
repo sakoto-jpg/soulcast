@@ -1,5 +1,6 @@
 import json
 import re
+from collections.abc import AsyncIterator
 from typing import Any
 from openai import AsyncOpenAI
 
@@ -48,6 +49,27 @@ class LLMAdapter:
         )
         content = resp.choices[0].message.content or ""
         return content.strip()
+
+    async def chat_stream(
+        self,
+        messages: list[dict[str, str]],
+        temperature: float | None = None,
+        max_tokens: int = 512,
+    ) -> AsyncIterator[str]:
+        client = self._get_client()
+        stream = await client.chat.completions.create(
+            model=self.model,
+            messages=messages,
+            temperature=self.temperature if temperature is None else temperature,
+            max_tokens=max_tokens,
+            stream=True,
+        )
+        async for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta.content
+            if delta:
+                yield delta
 
     async def chat_json(
         self,

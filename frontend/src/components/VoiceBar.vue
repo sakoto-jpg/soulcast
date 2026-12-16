@@ -16,7 +16,7 @@ const isPlaying = computed(() => playingId.value === props.message.id)
 
 function onPlayClick() {
   if (props.message.audio_url) {
-    toggle(props.message.id, props.message.audio_url)
+    toggle(props.message.id, props.message.audio_url, props.message.emotion || '')
   }
 }
 </script>

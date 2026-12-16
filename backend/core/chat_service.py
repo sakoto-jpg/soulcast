@@ -3,10 +3,14 @@ import logging
 import uuid
 from typing import Awaitable, Callable
 from backend.adapters.llm import LLMAdapter
-from backend.adapters.tts_gptsovits import GPTSoVITSAdapter
+from backend.adapters.tts_gptsovits import GPTSoVITSAdapter, clean_text_for_tts
 from backend.adapters.weather import WeatherAdapter
 from backend.core.character_loader import CharacterLoader
-from backend.core.prompt_builder import build_chat_messages, get_now, split_emotion_bubbles
+from backend.core.prompt_builder import (
+    build_chat_messages,
+    get_now,
+    split_emotion_bubbles,
+)
 from backend.core.runtime_config import UserSchedule, format_user_schedule_context
 from backend.db.repository import Repository
 from backend.schemas.character import CharacterConfig
@@ -101,35 +105,91 @@ class ChatService:
                 user_schedule_context=user_sched_ctx,
             )
 
-            # 3. 调用 LLM 生成口语回复，并解析每条气泡的情绪标签
-            raw_reply = await self.llm.chat(prompt_messages)
+            # 3. 调用 LLM 流式生成口语回复，每产出一个完整气泡立刻落库、推送并触发流式 TTS
             allowed_emos = set(char.tts.emotions.keys()) if char.tts.emotions else None
-            bubbles = split_emotion_bubbles(raw_reply, allowed_emotions=allowed_emos, max_bubbles=3)
-
-            # 4. 逐条落库、推送文本气泡，并异步触发 TTS
             group_id = uuid.uuid4().hex[:12]
             tts_on = await self.is_tts_enabled()
             should_tts = tts_on and char.tts.is_configured()
+            use_stream_tts = should_tts and char.tts.mode == "alltalk"
 
             replies: list[MessageOut] = []
-            for idx, (emotion, bubble) in enumerate(bubbles):
-                if idx > 0 and bubble_delay_seconds > 0:
-                    await asyncio.sleep(bubble_delay_seconds)
-                msg = await self.repo.add_message(
-                    character_id=character_id,
-                    role="assistant",
-                    content=bubble,
-                    group_id=group_id,
-                    created_at=get_now(char.meta.timezone).isoformat(),
-                    source="chat",
-                    emotion=emotion,
-                    audio_status="pending" if should_tts else "none",
-                )
-                replies.append(msg)
-                await self.broadcast({"type": "message", "data": msg.model_dump()})
+            last_emotion = ""
 
-                if should_tts:
-                    asyncio.create_task(self._synthesize_audio(msg.id, bubble, char, emotion))
+            async def _emit_bubble(emotion: str, bubble_text: str) -> None:
+                nonlocal last_emotion
+                if emotion:
+                    last_emotion = emotion
+                effective_emo = emotion or last_emotion
+                has_speakable = bool(clean_text_for_tts(bubble_text)) if should_tts else False
+
+                if use_stream_tts and has_speakable:
+                    msg = await self.repo.add_message(
+                        character_id=character_id,
+                        role="assistant",
+                        content=bubble_text,
+                        group_id=group_id,
+                        created_at=get_now(char.meta.timezone).isoformat(),
+                        source="chat",
+                        emotion=effective_emo,
+                        audio_status="ready",
+                    )
+                    updated = await self.repo.update_message_audio(msg.id, "ready", f"stream/{msg.id}")
+                    if updated:
+                        msg = updated
+                    replies.append(msg)
+                    await self.broadcast({"type": "message", "data": msg.model_dump()})
+                    # 第 2、3 条气泡提前后台预热缓存，利用第 1 条播放期间完成合成，实现句间 0 秒衔接
+                    if len(replies) >= 2:
+                        asyncio.create_task(self._prewarm_stream_audio(msg.id, bubble_text, char, effective_emo))
+                else:
+                    msg = await self.repo.add_message(
+                        character_id=character_id,
+                        role="assistant",
+                        content=bubble_text,
+                        group_id=group_id,
+                        created_at=get_now(char.meta.timezone).isoformat(),
+                        source="chat",
+                        emotion=effective_emo,
+                        audio_status="pending" if (should_tts and has_speakable) else "none",
+                    )
+                    replies.append(msg)
+                    await self.broadcast({"type": "message", "data": msg.model_dump()})
+                    # 第 2、3 条气泡提前后台预热缓存，利用第 1 条播放期间完成合成，实现句间 0 秒衔接
+                    if len(replies) >= 2:
+                        asyncio.create_task(self._prewarm_stream_audio(msg.id, bubble_text, char, effective_emo))
+                    if should_tts and has_speakable:
+                        asyncio.create_task(self._synthesize_audio(msg.id, bubble_text, char, effective_emo))
+
+            max_bubbles = 3
+            if hasattr(self.llm, "chat_stream"):
+                buf = ""
+                async for delta in self.llm.chat_stream(prompt_messages):
+                    buf += delta
+                    while "||" in buf and len(replies) < max_bubbles - 1:
+                        part, buf = buf.split("||", 1)
+                        parsed = split_emotion_bubbles(part, allowed_emotions=allowed_emos, max_bubbles=1)
+                        for emo, btext in parsed:
+                            if btext:
+                                await _emit_bubble(emo, btext)
+                if buf.strip():
+                    remaining_slots = max(1, max_bubbles - len(replies))
+                    parsed_tail = split_emotion_bubbles(
+                        buf,
+                        allowed_emotions=allowed_emos,
+                        max_bubbles=remaining_slots,
+                    )
+                    for idx, (emo, btext) in enumerate(parsed_tail):
+                        if idx > 0 and bubble_delay_seconds > 0 and not use_stream_tts:
+                            await asyncio.sleep(bubble_delay_seconds)
+                        if btext:
+                            await _emit_bubble(emo, btext)
+            else:
+                raw_reply = await self.llm.chat(prompt_messages)
+                bubbles = split_emotion_bubbles(raw_reply, allowed_emotions=allowed_emos, max_bubbles=max_bubbles)
+                for idx, (emo, btext) in enumerate(bubbles):
+                    if idx > 0 and bubble_delay_seconds > 0:
+                        await asyncio.sleep(bubble_delay_seconds)
+                    await _emit_bubble(emo, btext)
 
             return replies
         finally:
@@ -145,6 +205,26 @@ class ChatService:
             await self.broadcast({"type": "audio_pending", "data": updated.model_dump()})
         asyncio.create_task(self._synthesize_audio(msg.id, msg.content, char, msg.emotion))
         return updated
+
+    async def _prewarm_stream_audio(
+        self,
+        message_id: int,
+        text: str,
+        char: CharacterConfig,
+        emotion: str = "",
+    ) -> None:
+        try:
+            # 稍微让出 0.15s，确保第 1 条气泡的前端流式请求先拿到 TTS 锁
+            await asyncio.sleep(0.15)
+            got_any = False
+            async for _ in self.tts.stream_and_cache(message_id, text, char.tts, emotion=emotion):
+                got_any = True
+            if got_any:
+                cached = self.tts.get_cached_path(message_id, "mp3")
+                if cached.exists():
+                    await self.repo.update_message_audio(message_id, "ready", cached.name)
+        except Exception as exc:
+            logger.debug("Stream audio prewarm skipped/failed for msg %s: %s", message_id, exc)
 
     async def _synthesize_audio(
         self,
