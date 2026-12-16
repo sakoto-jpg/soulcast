@@ -18,7 +18,7 @@
 
 | ID | 名称 | 状态 | 优先级 | 前置条件 |
 | :--- | :--- | :--- | :--- | :--- |
-| BL-001 | 兰音等新角色的 GPT-SoVITS 音色与多情绪路由接入 | Blocked | P1 | 完成对应角色语音模型训练与情绪参考音频整理 |
+| BL-001 | 兰音（`Reine`）的 GPT-SoVITS 音色与多参考音频情绪路由接入 | Done | P1 | 已满足（2026-12-16 完成接入） |
 | BL-002 | 语音条显示时长与可视化波形进度 | Idea | P2 | 无 |
 | BL-003 | 长期记忆可视化查看与手动增删纠偏 | Idea | P2 | 无 |
 | BL-004 | 浏览器原生 Web Push 离线推送 | Idea | P3 | 需配置 HTTPS（PWA 推送前提） |
@@ -29,23 +29,23 @@
 
 ## 详细条目
 
-### BL-001：兰音等新角色的 GPT-SoVITS 音色与多情绪路由接入
+### BL-001：兰音（`Reine`）的 GPT-SoVITS 音色与多参考音频情绪路由接入
 
-- **状态**：Blocked
+- **状态**：Done（2026-12-16）
 - **优先级**：P1
 - **提出日期**：2026-12-15
 - **来源**：接入 `lanyin.yaml` 时提出
 
 #### 功能描述
-为兰音（及后续通过 `PERSONA_DISTILLATION.md` 蒸馏的新角色）接入专属 GPT-SoVITS v2Pro 音色与情绪参考音频表，实现与恬豆一致的情绪语音体验。
+为兰音接入专属 GPT-SoVITS v2Pro 音色（`Reine`）与 8 档情绪表，并在 `ha-wyoming-tts` 中支持 `refs/refs.json` 单情绪多参考音频随机抽取及 `whisper` 专属推理参数覆盖。
 
 #### 提出原因
-目前兰音的人格配置已具备高活人感，但因语音模型尚未训练，只能以纯文字模式运行。
+兰音的人格配置已具备高活人感，此前因语音模型未训练仅能以纯文字模式运行。
 
 #### 前置条件
-- [ ] 在 `Speech-based_reasoning` 中完成对应角色的 GPT-SoVITS v2Pro 权重训练
-- [ ] 整理角色情绪参考音频与 `refs/manifest.json`
-- [ ] 将对应 `tts.voice` 与 `tts.emotions` 写入 `characters/<id>.yaml`
+- [x] 在 `Speech-based_reasoning` 中完成 `Reine` GPT-SoVITS v2Pro 权重训练
+- [x] 整理 8 档情绪多参考音频与 `refs/refs.json`
+- [x] 将对应 `tts.voice` 与 `tts.emotions` 写入 `characters/lanyin.yaml`
 
 #### 预期价值
 多角色均可具备高表现力的情绪语音陪伴，发挥 SoulCast 完整体验。

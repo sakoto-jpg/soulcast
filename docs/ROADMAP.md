@@ -29,4 +29,4 @@
 - [ ] **历史消息上拉分页加载**：前端对接后端已有的 `GET /api/messages?before_id=...`
 - [ ] **角色级语音与草稿体验优化**：详见 [docs/TECHNICAL_DEBT.md](TECHNICAL_DEBT.md)
 - [ ] **长期记忆语义增强**：评估在 FTS5 之外是否引入轻量 Embedding 检索或显式“重要事实提取”
-- [ ] **多角色语音模型补齐**：待新角色（如兰音）的 GPT-SoVITS 音色与情绪参考音频训练完成后接入
+- [x] **兰音（`Reine`）多参考音频情绪路由接入**：支持 `refs/refs.json` 单情绪多参考音频随机抽样与 `whisper` 专属推理参数覆盖

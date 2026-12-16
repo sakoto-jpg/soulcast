@@ -204,14 +204,14 @@ def test_fastapi_endpoints_and_spa(tmp_path: Path):
         assert data["id"] == "tiandou"
         assert data["name"] == "恬豆"
 
-        # 验证角色列表包含 tiandou 与 lanyin，且 lanyin 为纯文字模式
+        # 验证角色列表包含 tiandou 与 lanyin，且均已配置语音
         chars_resp = client.get("/api/characters")
         assert chars_resp.status_code == 200
         chars_map = {c["id"]: c for c in chars_resp.json()}
         assert "tiandou" in chars_map
         assert "lanyin" in chars_map
         assert chars_map["lanyin"]["name"] == "兰音"
-        assert chars_map["lanyin"]["tts_configured"] is False
+        assert chars_map["lanyin"]["tts_configured"] is True
 
         # 切换 TTS 开关
         assert client.post("/api/settings/tts", json={"enabled": False}).json() == {"enabled": False}
