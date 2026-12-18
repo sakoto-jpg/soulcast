@@ -697,7 +697,13 @@ async def test_memory_identity_m0_m1_m2_acceptance(tmp_path: Path):
 
     # [验收 10] 故障降级：记忆召回失败不影响基本文字聊天
     class BrokenMemoryManager(MemoryManager):
-        async def recall_grouped(self, character_id: str, query: str, max_total_chars: int = 900):
+        async def recall_grouped(
+            self,
+            character_id: str,
+            query: str,
+            max_total_chars: int = 900,
+            include_profile: bool = False,
+        ):
             return {}
 
     cs = ChatService(
@@ -1059,6 +1065,389 @@ async def test_m2_1_hardening_regressions(tmp_path: Path):
     active_lanyin_self = await repo.list_memories("lanyin", scope="self", status="active")
     assert len(active_lanyin_self) == 1
     assert active_lanyin_self[0].supersedes_id == target_old.id
+
+
+@pytest.mark.asyncio
+async def test_m3_a_consolidation_and_sources(tmp_path: Path):
+    """覆盖 M3-A：多来源合并、保守冲突判定、有效时间与 supersede、旧库幂等回填及来源 API。"""
+    import aiosqlite
+    from fastapi.testclient import TestClient
+    from backend.config import Settings
+    from backend.core.memory_consolidator import ConsolidationDecision, MemoryConsolidator
+    from backend.core.memory_manager import MemoryManager
+    from backend.main import create_app
+    from backend.schemas.models import MemoryCandidate
+
+    # [验证 6] 旧库幂等回填：升级前已有 memories 记录，升级与重复 init 后自动回填 1 条 memory_sources
+    db_path = tmp_path / "m3a.db"
+    async with aiosqlite.connect(db_path) as conn:
+        await conn.executescript(
+            """
+            CREATE TABLE memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                character_id TEXT NOT NULL,
+                mem_type TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO memories (character_id, mem_type, content, created_at)
+            VALUES ('tiandou', 'daily_summary', '历史记录：喜欢新疆大盘鸡', '2026-10-01T22:00:00+08:00');
+            """
+        )
+        await conn.commit()
+
+    db = Database(db_path)
+    await db.init()
+    await db.init()  # 重复 init 不应产生重复来源记录
+    repo = Repository(db)
+
+    old_mems = await repo.list_memories("tiandou", status="active")
+    assert len(old_mems) == 1
+    assert old_mems[0].source_count == 1
+    old_sources = await repo.list_memory_sources("tiandou", old_mems[0].id)
+    assert len(old_sources) == 1
+    assert old_sources[0].source_type == "legacy"
+
+    # [验证 1 & 2] 多来源合并 + 相似非同义不误合并（Mock Consolidator）
+    class FakeConsolidator(MemoryConsolidator):
+        def __init__(self):
+            super().__init__(llm=FakeLLM())
+            self.next_decision = ConsolidationDecision(action="distinct")
+
+        async def evaluate(self, candidate, existing):
+            return self.next_decision
+
+    consolidator = FakeConsolidator()
+    mm = MemoryManager(repo, consolidator=consolidator)
+
+    # 先写入一条 B 站回放字幕记忆
+    r1 = await mm.ingest_candidates_with_report(
+        "tiandou",
+        [
+            MemoryCandidate(
+                scope="self",
+                mem_type="preference",
+                content="非常喜欢吃火锅",
+                source_type="bilibili_replay",
+                source_ref="surf:1:BV001",
+                attribution="character_self",
+                evidence_level="subtitle",
+                confidence=0.8,
+                importance=0.75,
+            )
+        ],
+    )
+    assert len(r1.saved) == 1
+    base_mem = r1.saved[0]
+    assert base_mem.source_count == 1
+
+    # 同文本不同来源（BV002）-> 精确规范化命中直接合并
+    r2 = await mm.ingest_candidates_with_report(
+        "tiandou",
+        [
+            MemoryCandidate(
+                scope="self",
+                mem_type="preference",
+                content="非常喜欢吃火锅！",
+                source_type="bilibili_replay",
+                source_ref="surf:2:BV002",
+                attribution="character_self",
+                evidence_level="subtitle",
+                confidence=0.8,
+                importance=0.8,
+            )
+        ],
+    )
+    assert len(r2.saved) == 0
+    assert r2.merged == 1
+
+    # 同来源重试（BV002）-> 幂等跳过
+    r2_dup = await mm.ingest_candidates_with_report(
+        "tiandou",
+        [
+            MemoryCandidate(
+                scope="self",
+                mem_type="preference",
+                content="非常喜欢吃火锅",
+                source_type="bilibili_replay",
+                source_ref="surf:2:BV002",
+                attribution="character_self",
+                evidence_level="subtitle",
+            )
+        ],
+    )
+    assert r2_dup.merged == 0
+    assert r2_dup.skipped == 1
+
+    # 不同表述但语义等价（chat/msg:10），Consolidator 判定 corroborate -> 合并并强化置信度
+    consolidator.next_decision = ConsolidationDecision(
+        action="corroborate",
+        target_id=base_mem.id,
+        reason="同一火锅偏好在聊天中被本人再次确认",
+    )
+    r3 = await mm.ingest_candidates_with_report(
+        "tiandou",
+        [
+            MemoryCandidate(
+                scope="self",
+                mem_type="preference",
+                content="平时特别爱吃重庆火锅",
+                source_type="chat",
+                source_ref="msg:10",
+                attribution="character_self",
+                evidence_level="direct_statement",
+                confidence=0.85,
+                importance=0.85,
+            )
+        ],
+    )
+    assert r3.merged == 1
+    assert len(r3.saved) == 0
+
+    merged_sources = await repo.list_memory_sources("tiandou", base_mem.id)
+    assert len(merged_sources) == 3
+    refreshed_mems = {m.id: m for m in await repo.list_memories("tiandou", scope="self", status="active")}
+    assert refreshed_mems[base_mem.id].source_count == 3
+    assert refreshed_mems[base_mem.id].confidence > 0.8
+    assert refreshed_mems[base_mem.id].evidence_level == "direct_statement"
+
+    # 多来源确认的稳定偏好在 include_profile=True 时即使查询无关也能克制召回，而默认 False 不召回
+    assert await mm.recall_grouped("tiandou", "今天外面天气怎么样") == {}
+    profile_recalled = await mm.recall_grouped("tiandou", "今天外面天气怎么样", include_profile=True)
+    assert "self" in profile_recalled
+    assert any(m.id == base_mem.id for m in profile_recalled["self"])
+
+    # 相似非同义（distinct）-> 独立入库不误合并
+    consolidator.next_decision = ConsolidationDecision(action="distinct", reason="奶茶与火锅是不同食物")
+    r_distinct = await mm.ingest_candidates_with_report(
+        "tiandou",
+        [
+            MemoryCandidate(
+                scope="self",
+                mem_type="preference",
+                content="吃火锅时也喜欢配芋泥波波奶茶",
+                source_type="chat",
+                source_ref="msg:11",
+                attribution="character_self",
+                evidence_level="direct_statement",
+            )
+        ],
+    )
+    assert len(r_distinct.saved) == 1
+
+    # [验证 3] 跨角色隔离：lanyin 写入同文本记忆不得与 tiandou 合并
+    r_lanyin = await mm.ingest_candidates_with_report(
+        "lanyin",
+        [
+            MemoryCandidate(
+                scope="self",
+                mem_type="preference",
+                content="非常喜欢吃火锅",
+                source_type="chat",
+                source_ref="msg:1",
+                attribution="character_self",
+                evidence_level="direct_statement",
+            )
+        ],
+    )
+    assert len(r_lanyin.saved) == 1
+    assert r_lanyin.merged == 0
+    assert await repo.list_memory_sources("lanyin", base_mem.id) == []
+
+    # [验证 4] 冲突标记 disputed：双方互存 conflict_with，且不进入 active 召回
+    consolidator.next_decision = ConsolidationDecision(action="distinct")
+    coffee_old = (
+        await mm.ingest_candidates(
+            "tiandou",
+            [
+                MemoryCandidate(
+                    scope="self",
+                    mem_type="preference",
+                    content="每天早上必须喝冰美式咖啡",
+                    source_type="chat",
+                    source_ref="msg:20",
+                    attribution="character_self",
+                    evidence_level="direct_statement",
+                )
+            ],
+        )
+    )[0]
+    consolidator.next_decision = ConsolidationDecision(
+        action="conflict",
+        target_id=coffee_old.id,
+        reason="与先前每天喝冰美式存在矛盾",
+    )
+    r_conflict = await mm.ingest_candidates_with_report(
+        "tiandou",
+        [
+            MemoryCandidate(
+                scope="self",
+                mem_type="preference",
+                content="完全不喝美式咖啡，喝了会心悸",
+                source_type="chat",
+                source_ref="msg:21",
+                attribution="character_self",
+                evidence_level="direct_statement",
+            )
+        ],
+    )
+    assert r_conflict.disputed == 1
+    assert len(r_conflict.saved) == 1
+    coffee_new = r_conflict.saved[0]
+    assert coffee_new.status == "disputed"
+    disputed_list = await repo.list_memories("tiandou", scope="self", status="disputed")
+    disputed_by_id = {m.id: m for m in disputed_list}
+    assert coffee_old.id in disputed_by_id
+    assert coffee_new.id in disputed_by_id
+    assert coffee_new.id in disputed_by_id[coffee_old.id].metadata.get("conflict_with", [])
+    assert coffee_old.id in disputed_by_id[coffee_new.id].metadata.get("conflict_with", [])
+    assert await mm.recall_grouped("tiandou", "冰美式咖啡") == {}
+
+    # [验证 5] 时间演变 supersede：弱证据自动降级为 disputed，强证据执行原子替代并写 valid_from/valid_to
+    consolidator.next_decision = ConsolidationDecision(action="distinct")
+    game_old = (
+        await mm.ingest_candidates(
+            "tiandou",
+            [
+                MemoryCandidate(
+                    scope="self",
+                    mem_type="preference",
+                    content="最近每天晚上都在玩原神",
+                    source_type="bilibili_replay",
+                    source_ref="surf:10:BV_G1",
+                    attribution="character_self",
+                    evidence_level="subtitle",
+                )
+            ],
+        )
+    )[0]
+    # 弱证据 official_summary 触发 supersede -> 降级为 disputed，保护旧记忆不被自动推翻
+    consolidator.next_decision = ConsolidationDecision(
+        action="supersede",
+        target_id=game_old.id,
+        reason="AI 总结称最近很少玩原神",
+    )
+    r_weak_sup = await mm.ingest_candidates_with_report(
+        "tiandou",
+        [
+            MemoryCandidate(
+                scope="self",
+                mem_type="preference",
+                content="近期好像很少玩原神了",
+                source_type="bilibili_replay",
+                source_ref="surf:11:BV_G2",
+                attribution="character_self",
+                evidence_level="official_summary",
+            )
+        ],
+    )
+    assert r_weak_sup.superseded == 0
+    assert r_weak_sup.disputed == 1
+
+    # 另建一条 active 记忆并用强证据 direct_statement 触发 supersede
+    consolidator.next_decision = ConsolidationDecision(action="distinct")
+    sleep_old = (
+        await mm.ingest_candidates(
+            "tiandou",
+            [
+                MemoryCandidate(
+                    scope="self",
+                    mem_type="fact",
+                    content="最近作息都是凌晨三点才睡觉",
+                    source_type="chat",
+                    source_ref="msg:30",
+                    attribution="character_self",
+                    evidence_level="direct_statement",
+                )
+            ],
+        )
+    )[0]
+    consolidator.next_decision = ConsolidationDecision(
+        action="supersede",
+        target_id=sleep_old.id,
+        reason="本人明确表示作息已经调整为十一点睡",
+    )
+    r_strong_sup = await mm.ingest_candidates_with_report(
+        "tiandou",
+        [
+            MemoryCandidate(
+                scope="self",
+                mem_type="fact",
+                content="现在作息已经调整为晚上十一点睡觉",
+                source_type="chat",
+                source_ref="msg:31",
+                attribution="character_self",
+                evidence_level="direct_statement",
+            )
+        ],
+    )
+    assert r_strong_sup.superseded == 1
+    assert len(r_strong_sup.saved) == 1
+    sleep_new = r_strong_sup.saved[0]
+    assert sleep_new.supersedes_id == sleep_old.id
+    assert sleep_new.valid_from != ""
+    superseded_list = await repo.list_memories("tiandou", scope="self", status="superseded")
+    old_sleep_after = next(m for m in superseded_list if m.id == sleep_old.id)
+    assert old_sleep_after.valid_to != ""
+
+    # expire() 将记忆标为已过时后不再进入普通召回
+    expired = await mm.expire("tiandou", sleep_new.id, valid_to="2020-01-01T00:00:00+08:00")
+    assert expired is not None
+    assert expired.valid_to == "2020-01-01T00:00:00+08:00"
+    assert all(m.id != sleep_new.id for m in await repo.recall_relevant("tiandou", "十一点睡觉"))
+
+    # API 端到端验证：GET /api/memories/{memory_id}/sources 与 source_count
+    custom = Settings(
+        data_dir=tmp_path / "api_data",
+        characters_dir=CHARACTERS_DIR,
+        llm_api_key="test-key",
+    )
+    custom.ensure_dirs()
+    app = create_app(custom_settings=custom, enable_scheduler=False)
+    with TestClient(app) as client:
+        # 直接通过 app.state.memory_manager 写入两条同内容不同来源记忆
+        api_mm: MemoryManager = app.state.memory_manager
+        await api_mm.ingest_candidates(
+            "tiandou",
+            [
+                MemoryCandidate(
+                    scope="self",
+                    mem_type="fact",
+                    content="在乌鲁木齐长大",
+                    source_type="chat",
+                    source_ref="msg:100",
+                    attribution="character_self",
+                    evidence_level="direct_statement",
+                ),
+                MemoryCandidate(
+                    scope="self",
+                    mem_type="fact",
+                    content="在乌鲁木齐长大",
+                    source_type="bilibili_replay",
+                    source_ref="surf:9:BV999",
+                    attribution="character_self",
+                    evidence_level="subtitle",
+                ),
+            ],
+        )
+        mems_resp = client.get("/api/memories", params={"character_id": "tiandou", "scope": "self"})
+        assert mems_resp.status_code == 200
+        mems_data = mems_resp.json()
+        assert len(mems_data) == 1
+        assert mems_data[0]["source_count"] == 2
+        mem_id = mems_data[0]["id"]
+
+        src_resp = client.get(f"/api/memories/{mem_id}/sources", params={"character_id": "tiandou"})
+        assert src_resp.status_code == 200
+        src_data = src_resp.json()
+        assert len(src_data) == 2
+        assert {s["source_ref"] for s in src_data} == {"msg:100", "surf:9:BV999"}
+
+        # 跨角色查来源应返回空列表
+        other_src_resp = client.get(f"/api/memories/{mem_id}/sources", params={"character_id": "lanyin"})
+        assert other_src_resp.status_code == 200
+        assert other_src_resp.json() == []
+
 
 
 

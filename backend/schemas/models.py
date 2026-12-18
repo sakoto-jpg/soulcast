@@ -82,6 +82,19 @@ class MemoryCandidate(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class MemorySourceOut(BaseModel):
+    id: int
+    memory_id: int
+    character_id: str
+    source_type: str
+    source_ref: str = ""
+    evidence_level: EvidenceLevel = "inference"
+    observed_at: str = ""
+    snippet: str = ""
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+
+
 class MemoryOut(BaseModel):
     id: int
     character_id: str
@@ -100,6 +113,7 @@ class MemoryOut(BaseModel):
     importance: float = 0.5
     status: MemoryStatus = "active"
     supersedes_id: int | None = None
+    source_count: int = 1
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: str
     updated_at: str = ""

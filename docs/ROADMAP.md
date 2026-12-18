@@ -28,8 +28,8 @@
 ### Phase 2：交互体验与记忆增强（按需推进）
 - [ ] **历史消息上拉分页加载**：前端对接后端已有的 `GET /api/messages?before_id=...`
 - [ ] **角色级语音与草稿体验优化**：详见 [docs/TECHNICAL_DEBT.md](TECHNICAL_DEBT.md)
-- [x] **Memory & Identity System（多主体长期记忆基础架构 M0–M2）**：已完成结构化记忆数据模型与幂等迁移（M0）、统一审校器 `MemoryManager` 与 B 站 Self Memory 接入（M1）、对话记忆分类提取与分主体召回注入（M2）。实施规格见 [MEMORY_ARCHITECTURE.md](MEMORY_ARCHITECTURE.md)
-- [ ] **记忆管理界面与手动纠偏**：详见 [docs/BACKLOG.md](BACKLOG.md) BL-003
-- [ ] **纵向自我认知与自我变化回顾**：待基础记忆和时间线成熟后再推进，详见 [docs/BACKLOG.md](BACKLOG.md) BL-008
+- [x] **Memory & Identity System（多主体长期记忆基础架构 M0–M3-A）**：已完成结构化记忆数据模型与幂等迁移（M0）、统一审校器 `MemoryManager` 与 B 站 Self Memory 接入（M1）、对话记忆分类提取与分主体召回注入（M2），以及多来源证据表 `memory_sources`、重复合并、保守冲突标记（`disputed`）、有效时间与 `GET /api/memories/{id}/sources`（M3-A）。实施规格见 [MEMORY_ARCHITECTURE.md](MEMORY_ARCHITECTURE.md)
+- [ ] **记忆管理界面与手动纠偏（M3-B）**：详见 [docs/BACKLOG.md](BACKLOG.md) BL-003
+- [ ] **纵向自我认知与自我变化回顾（M3-C）**：待 M3-B 治理能力完善后再推进，详见 [docs/BACKLOG.md](BACKLOG.md) BL-008
 - [ ] **语义检索增强**：评估在 FTS5 之外是否确有必要引入轻量 Embedding 检索；不把独立向量数据库作为第一阶段前置条件
 - [x] **兰音（`Reine`）多参考音频情绪路由接入**：支持 `refs/refs.json` 单情绪多参考音频随机抽样与 `whisper` 专属推理参数覆盖

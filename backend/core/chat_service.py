@@ -84,7 +84,7 @@ class ChatService:
             weather_str, today_logs, grouped_memories, recent, recent_surf = await asyncio.gather(
                 self.weather.get_summary(char.meta.location),
                 self.repo.list_life_logs(character_id, now.strftime("%Y-%m-%d")),
-                self.memory_manager.recall_grouped(character_id, text),
+                self.memory_manager.recall_grouped(character_id, text, include_profile=True),
                 self.repo.list_messages(character_id, limit=24),
                 self.repo.list_recent_surf_items(character_id, hours=48, limit=5),
             )

@@ -16,6 +16,7 @@ from backend.api.ws import ConnectionManager, router as ws_router
 from backend.config import Settings, settings as default_settings
 from backend.core.character_loader import CharacterLoader
 from backend.core.chat_service import ChatService
+from backend.core.memory_consolidator import MemoryConsolidator
 from backend.core.memory_manager import MemoryManager
 from backend.core.proactive import ProactiveService
 from backend.core.runtime_config import GlobalSettings, load_global_settings
@@ -61,7 +62,8 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
         weather = WeatherAdapter()
         notifier = NotifyAdapter(global_cfg.notify_webhook_url, global_cfg.app_public_url)
         bilibili = BilibiliAdapter(cookie=global_cfg.bilibili_cookie)
-        memory_manager = MemoryManager(repo)
+        memory_consolidator = MemoryConsolidator(llm)
+        memory_manager = MemoryManager(repo, consolidator=memory_consolidator)
 
         chat_service = ChatService(
             repo=repo,
@@ -218,6 +220,7 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
         app.state.life_scheduler = life_scheduler
         app.state.surf_engine = surf_engine
         app.state.surf_scheduler = surf_scheduler
+        app.state.memory_consolidator = memory_consolidator
         app.state.memory_manager = memory_manager
         app.state.memory_engine = memory_engine
 

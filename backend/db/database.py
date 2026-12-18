@@ -91,6 +91,23 @@ CREATE TABLE IF NOT EXISTS surf_items (
 
 CREATE INDEX IF NOT EXISTS idx_surf_items_char_created
 ON surf_items(character_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS memory_sources (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id INTEGER NOT NULL,
+    character_id TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    source_ref TEXT NOT NULL DEFAULT '',
+    evidence_level TEXT NOT NULL DEFAULT 'inference',
+    observed_at TEXT NOT NULL DEFAULT '',
+    snippet TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    UNIQUE(memory_id, source_type, source_ref)
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_sources_mem ON memory_sources(memory_id);
+CREATE INDEX IF NOT EXISTS idx_memory_sources_char ON memory_sources(character_id, source_type, source_ref);
 """
 
 FTS_TRIGRAM_SQL = """
@@ -184,6 +201,30 @@ class Database:
                 self.fts_enabled = True
             except aiosqlite.OperationalError:
                 self.fts_enabled = False
+
+            # M3-A 幂等历史回填：为尚无 memory_sources 记录的旧记忆补写初始来源
+            await db.execute(
+                """
+                INSERT OR IGNORE INTO memory_sources (
+                    memory_id, character_id, source_type, source_ref,
+                    evidence_level, observed_at, snippet, metadata_json, created_at
+                )
+                SELECT
+                    m.id,
+                    m.character_id,
+                    COALESCE(NULLIF(m.source_type, ''), 'legacy'),
+                    COALESCE(m.source_ref, ''),
+                    COALESCE(NULLIF(m.evidence_level, ''), 'inference'),
+                    COALESCE(NULLIF(m.observed_at, ''), m.created_at),
+                    m.content,
+                    COALESCE(NULLIF(m.metadata_json, ''), '{}'),
+                    m.created_at
+                FROM memories m
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM memory_sources ms WHERE ms.memory_id = m.id
+                )
+                """
+            )
             await db.commit()
 
     def connect(self) -> aiosqlite.Connection:

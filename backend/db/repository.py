@@ -3,7 +3,14 @@ import json
 import re
 import aiosqlite
 from backend.db.database import Database
-from backend.schemas.models import LifeLogOut, LinkCardOut, MemoryOut, MessageOut, SurfItemOut
+from backend.schemas.models import (
+    LifeLogOut,
+    LinkCardOut,
+    MemoryOut,
+    MemorySourceOut,
+    MessageOut,
+    SurfItemOut,
+)
 
 
 def _parse_link_card(raw: str | None) -> LinkCardOut | None:
@@ -91,9 +98,32 @@ def _row_to_memory(row: aiosqlite.Row) -> MemoryOut:
         importance=float(row["importance"]) if "importance" in keys and row["importance"] is not None else 0.5,
         status=row["status"] if "status" in keys and row["status"] else "active",
         supersedes_id=row["supersedes_id"] if "supersedes_id" in keys else None,
+        source_count=int(row["source_count"]) if "source_count" in keys and row["source_count"] else 1,
         metadata=meta,
         created_at=row["created_at"],
         updated_at=row["updated_at"] if "updated_at" in keys and row["updated_at"] else "",
+    )
+
+
+def _row_to_memory_source(row: aiosqlite.Row) -> MemorySourceOut:
+    raw_meta = row["metadata_json"] or "{}"
+    try:
+        meta = json.loads(raw_meta)
+        if not isinstance(meta, dict):
+            meta = {}
+    except Exception:
+        meta = {}
+    return MemorySourceOut(
+        id=row["id"],
+        memory_id=row["memory_id"],
+        character_id=row["character_id"],
+        source_type=row["source_type"],
+        source_ref=row["source_ref"] or "",
+        evidence_level=row["evidence_level"] or "inference",
+        observed_at=row["observed_at"] or "",
+        snippet=row["snippet"] or "",
+        metadata=meta,
+        created_at=row["created_at"],
     )
 
 
@@ -347,8 +377,34 @@ class Repository:
                 ),
             )
             mem_id = cursor.lastrowid
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO memory_sources (
+                    memory_id, character_id, source_type, source_ref,
+                    evidence_level, observed_at, snippet, metadata_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mem_id,
+                    character_id,
+                    source_type or "legacy",
+                    source_ref or "",
+                    evidence_level or "inference",
+                    observed_at or created_at,
+                    content[:300],
+                    meta_json,
+                    created_at,
+                ),
+            )
             await conn.commit()
-            cur = await conn.execute("SELECT * FROM memories WHERE id = ?", (mem_id,))
+            cur = await conn.execute(
+                """
+                SELECT m.*, (SELECT COUNT(*) FROM memory_sources ms WHERE ms.memory_id = m.id) AS source_count
+                FROM memories m WHERE m.id = ?
+                """,
+                (mem_id,),
+            )
             row = await cur.fetchone()
             return _row_to_memory(row)
 
@@ -359,14 +415,16 @@ class Repository:
         source_ref: str,
         content: str,
     ) -> MemoryOut | None:
+        norm_target = re.sub(r"[\s，。！？!?,.;；：:\"'“”‘’]+", "", content or "").lower()
         async with self.db.connect() as conn:
             conn.row_factory = aiosqlite.Row
             if source_ref:
                 cur = await conn.execute(
                     """
-                    SELECT * FROM memories
-                    WHERE character_id = ? AND scope = ? AND source_ref = ? AND content = ? AND status = 'active'
-                    ORDER BY id DESC LIMIT 1
+                    SELECT m.*, (SELECT COUNT(*) FROM memory_sources ms WHERE ms.memory_id = m.id) AS source_count
+                    FROM memories m
+                    WHERE m.character_id = ? AND m.scope = ? AND m.source_ref = ? AND m.content = ? AND m.status = 'active'
+                    ORDER BY m.id DESC LIMIT 1
                     """,
                     (character_id, scope, source_ref, content),
                 )
@@ -375,11 +433,189 @@ class Repository:
                     return _row_to_memory(row)
             cur = await conn.execute(
                 """
-                SELECT * FROM memories
-                WHERE character_id = ? AND scope = ? AND content = ? AND status = 'active'
-                ORDER BY id DESC LIMIT 1
+                SELECT m.*, (SELECT COUNT(*) FROM memory_sources ms WHERE ms.memory_id = m.id) AS source_count
+                FROM memories m
+                WHERE m.character_id = ? AND m.scope = ? AND m.status = 'active'
+                ORDER BY m.id DESC LIMIT 100
                 """,
-                (character_id, scope, content),
+                (character_id, scope),
+            )
+            rows = await cur.fetchall()
+            for r in rows:
+                if r["content"] == content:
+                    return _row_to_memory(r)
+                norm_existing = re.sub(r"[\s，。！？!?,.;；：:\"'“”‘’]+", "", r["content"] or "").lower()
+                if norm_target and norm_existing == norm_target:
+                    return _row_to_memory(r)
+            return None
+
+    async def attach_memory_source(
+        self,
+        character_id: str,
+        memory_id: int,
+        *,
+        source_type: str,
+        source_ref: str,
+        evidence_level: str,
+        observed_at: str,
+        snippet: str,
+        metadata: dict | None,
+        updated_at: str,
+        new_confidence: float,
+        new_importance: float,
+        upgraded_evidence: str | None = None,
+    ) -> tuple[bool, MemoryOut]:
+        """在单事务内向已有记忆追加新来源并强化置信度/重要性（同来源幂等忽略）。"""
+        meta_json = json.dumps(metadata or {}, ensure_ascii=False)
+        async with aiosqlite.connect(self.db.db_path, isolation_level=None) as conn:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = await conn.execute(
+                    "SELECT id FROM memories WHERE id = ? AND character_id = ? AND status = 'active'",
+                    (memory_id, character_id),
+                )
+                if (await cur.fetchone()) is None:
+                    raise ValueError(f"Active memory {memory_id} not found for character '{character_id}'")
+
+                ins = await conn.execute(
+                    """
+                    INSERT OR IGNORE INTO memory_sources (
+                        memory_id, character_id, source_type, source_ref,
+                        evidence_level, observed_at, snippet, metadata_json, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        memory_id,
+                        character_id,
+                        source_type or "legacy",
+                        source_ref or "",
+                        evidence_level or "inference",
+                        observed_at or updated_at,
+                        snippet[:300],
+                        meta_json,
+                        updated_at,
+                    ),
+                )
+                attached = ins.rowcount == 1
+                if attached:
+                    await conn.execute(
+                        """
+                        UPDATE memories
+                        SET confidence = ?,
+                            importance = ?,
+                            evidence_level = COALESCE(?, evidence_level),
+                            updated_at = ?
+                        WHERE id = ? AND character_id = ?
+                        """,
+                        (
+                            float(new_confidence),
+                            float(new_importance),
+                            upgraded_evidence,
+                            updated_at,
+                            memory_id,
+                            character_id,
+                        ),
+                    )
+                await conn.execute("COMMIT")
+            except Exception:
+                await conn.execute("ROLLBACK")
+                raise
+
+            cur2 = await conn.execute(
+                """
+                SELECT m.*, (SELECT COUNT(*) FROM memory_sources ms WHERE ms.memory_id = m.id) AS source_count
+                FROM memories m WHERE m.id = ?
+                """,
+                (memory_id,),
+            )
+            row = await cur2.fetchone()
+            return attached, _row_to_memory(row)
+
+    async def list_memory_sources(self, character_id: str, memory_id: int) -> list[MemorySourceOut]:
+        async with self.db.connect() as conn:
+            conn.row_factory = aiosqlite.Row
+            cur = await conn.execute(
+                """
+                SELECT * FROM memory_sources
+                WHERE character_id = ? AND memory_id = ?
+                ORDER BY id ASC
+                """,
+                (character_id, memory_id),
+            )
+            rows = await cur.fetchall()
+            return [_row_to_memory_source(r) for r in rows]
+
+    async def mark_memories_disputed(
+        self,
+        character_id: str,
+        memory_a_id: int,
+        memory_b_id: int,
+        reason: str,
+        updated_at: str,
+    ) -> None:
+        """在单事务内将同一角色下存在冲突的两条记忆双向标记为 disputed 并记录关联。"""
+        async with aiosqlite.connect(self.db.db_path, isolation_level=None) as conn:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                for mid, other_id in ((memory_a_id, memory_b_id), (memory_b_id, memory_a_id)):
+                    cur = await conn.execute(
+                        "SELECT id, metadata_json FROM memories WHERE id = ? AND character_id = ?",
+                        (mid, character_id),
+                    )
+                    row = await cur.fetchone()
+                    if row is None:
+                        raise ValueError(f"Memory {mid} not found for character '{character_id}'")
+                    try:
+                        meta = json.loads(row["metadata_json"] or "{}")
+                        if not isinstance(meta, dict):
+                            meta = {}
+                    except Exception:
+                        meta = {}
+                    conflicts = list(meta.get("conflict_with") or [])
+                    if other_id not in conflicts:
+                        conflicts.append(other_id)
+                    meta["conflict_with"] = conflicts
+                    if reason:
+                        meta["conflict_reason"] = reason[:200]
+                    await conn.execute(
+                        """
+                        UPDATE memories
+                        SET status = 'disputed', metadata_json = ?, updated_at = ?
+                        WHERE id = ? AND character_id = ?
+                        """,
+                        (json.dumps(meta, ensure_ascii=False), updated_at, mid, character_id),
+                    )
+                await conn.execute("COMMIT")
+            except Exception:
+                await conn.execute("ROLLBACK")
+                raise
+
+    async def expire_memory(
+        self,
+        character_id: str,
+        memory_id: int,
+        valid_to: str,
+        updated_at: str,
+    ) -> MemoryOut | None:
+        async with self.db.connect() as conn:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute(
+                """
+                UPDATE memories SET valid_to = ?, updated_at = ?
+                WHERE id = ? AND character_id = ?
+                """,
+                (valid_to, updated_at, memory_id, character_id),
+            )
+            await conn.commit()
+            cur = await conn.execute(
+                """
+                SELECT m.*, (SELECT COUNT(*) FROM memory_sources ms WHERE ms.memory_id = m.id) AS source_count
+                FROM memories m WHERE m.id = ? AND m.character_id = ?
+                """,
+                (memory_id, character_id),
             )
             row = await cur.fetchone()
             return _row_to_memory(row) if row else None
@@ -428,16 +664,19 @@ class Repository:
                 upd_cur = await conn.execute(
                     """
                     UPDATE memories
-                    SET status = 'superseded', updated_at = ?
+                    SET status = 'superseded',
+                        valid_to = CASE WHEN valid_to = '' THEN ? ELSE valid_to END,
+                        updated_at = ?
                     WHERE id = ? AND character_id = ? AND status = 'active'
                     """,
-                    (created_at, old_memory_id, character_id),
+                    (created_at, created_at, old_memory_id, character_id),
                 )
                 if upd_cur.rowcount != 1:
                     raise ValueError(
                         f"Concurrent supersede conflict on memory {old_memory_id}"
                     )
 
+                eff_valid_from = valid_from or created_at
                 cursor = await conn.execute(
                     """
                     INSERT INTO memories (
@@ -455,7 +694,7 @@ class Repository:
                         mem_type,
                         content,
                         event_at,
-                        valid_from,
+                        eff_valid_from,
                         valid_to,
                         observed_at or created_at,
                         source_type,
@@ -471,12 +710,38 @@ class Repository:
                     ),
                 )
                 new_id = cursor.lastrowid
+                await conn.execute(
+                    """
+                    INSERT OR IGNORE INTO memory_sources (
+                        memory_id, character_id, source_type, source_ref,
+                        evidence_level, observed_at, snippet, metadata_json, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_id,
+                        character_id,
+                        source_type or "legacy",
+                        source_ref or "",
+                        evidence_level or "inference",
+                        observed_at or created_at,
+                        content[:300],
+                        meta_json,
+                        created_at,
+                    ),
+                )
                 await conn.execute("COMMIT")
             except Exception:
                 await conn.execute("ROLLBACK")
                 raise
 
-            cur2 = await conn.execute("SELECT * FROM memories WHERE id = ?", (new_id,))
+            cur2 = await conn.execute(
+                """
+                SELECT m.*, (SELECT COUNT(*) FROM memory_sources ms WHERE ms.memory_id = m.id) AS source_count
+                FROM memories m WHERE m.id = ?
+                """,
+                (new_id,),
+            )
             new_row = await cur2.fetchone()
             return _row_to_memory(new_row)
 
@@ -494,15 +759,18 @@ class Repository:
         if not raw_tokens:
             return []
 
-        # FTS5 trigram 词项（优先完整词及 3 字切词）
+        # FTS5 trigram 词项（优先完整词及 3 字切词，包含句尾 3 字以覆盖中文末尾核心实体）
         fts_tokens: list[str] = []
         for t in raw_tokens:
             if len(t) >= 3:
                 fts_tokens.append(t)
                 if len(t) > 6:
-                    fts_tokens.extend(t[i : i + 3] for i in range(0, min(len(t) - 2, 12), 2))
+                    fts_tokens.extend(t[i : i + 3] for i in range(0, min(len(t) - 2, 16), 2))
+                    tail3 = t[-3:]
+                    if tail3 not in fts_tokens:
+                        fts_tokens.append(tail3)
 
-        # LIKE 兜底词项：对无空格中文短语补充 2 字切分（剔除常见口语虚词，避免误召回）
+        # LIKE 兜底词项：对无空格中文短语补充 2 字切分（剔除常见口语虚词，避免误召回；覆盖句尾核心名词）
         stop_bigrams = {
             "今天", "明天", "昨天", "现在", "最近", "怎么", "什么", "哪里", "为什么",
             "一下", "一点", "这个", "那个", "觉得", "感觉", "可以", "有没有", "是不是",
@@ -513,11 +781,15 @@ class Repository:
             if t not in stop_bigrams and t not in like_tokens:
                 like_tokens.append(t)
             if len(t) >= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", t):
-                for i in range(0, min(len(t) - 1, 10)):
+                # 优先确保句尾 2 字核心词不被截断
+                tail2 = t[-2:]
+                if tail2 not in stop_bigrams and tail2 not in like_tokens:
+                    like_tokens.append(tail2)
+                for i in range(0, min(len(t) - 1, 14)):
                     bg = t[i : i + 2]
                     if bg not in stop_bigrams and bg not in like_tokens:
                         like_tokens.append(bg)
-        like_tokens = like_tokens[:8]
+        like_tokens = like_tokens[:14]
 
         scope_sql = ""
         scope_params: list = []
@@ -530,6 +802,9 @@ class Repository:
         status_sql = f" AND m.status IN ({status_placeholders})"
         status_params = list(statuses)
 
+        now_iso = datetime.now(timezone.utc).isoformat()
+        valid_sql = " AND (m.valid_to = '' OR m.valid_to >= ?)"
+
         async with self.db.connect() as conn:
             conn.row_factory = aiosqlite.Row
             rows: list[aiosqlite.Row] = []
@@ -541,13 +816,14 @@ class Repository:
                     try:
                         cur = await conn.execute(
                             f"""
-                            SELECT m.* FROM memories m
+                            SELECT m.*, (SELECT COUNT(*) FROM memory_sources ms WHERE ms.memory_id = m.id) AS source_count
+                            FROM memories m
                             JOIN memories_fts f ON m.id = f.rowid
-                            WHERE m.character_id = ? {status_sql} {scope_sql} AND memories_fts MATCH ?
+                            WHERE m.character_id = ? {status_sql} {scope_sql} {valid_sql} AND memories_fts MATCH ?
                             ORDER BY bm25(memories_fts), m.importance DESC, m.id DESC
                             LIMIT ?
                             """,
-                            [character_id] + status_params + scope_params + [match_expr, limit * 2],
+                            [character_id] + status_params + scope_params + [now_iso, match_expr, limit * 2],
                         )
                         rows = await cur.fetchall()
                     except aiosqlite.OperationalError:
@@ -559,13 +835,15 @@ class Repository:
                     [character_id]
                     + status_params
                     + scope_params
+                    + [now_iso]
                     + [f"%{t}%" for t in like_tokens]
                     + [limit * 2]
                 )
                 cur = await conn.execute(
                     f"""
-                    SELECT m.* FROM memories m
-                    WHERE m.character_id = ? {status_sql} {scope_sql} AND ({like_clauses})
+                    SELECT m.*, (SELECT COUNT(*) FROM memory_sources ms WHERE ms.memory_id = m.id) AS source_count
+                    FROM memories m
+                    WHERE m.character_id = ? {status_sql} {scope_sql} {valid_sql} AND ({like_clauses})
                     ORDER BY m.importance DESC, m.confidence DESC, m.id DESC
                     LIMIT ?
                     """,
@@ -579,26 +857,31 @@ class Repository:
         self,
         character_id: str,
         scopes: tuple[str, ...] = ("user", "self"),
-        min_importance: float = 0.85,
+        min_importance: float = 0.9,
         limit: int = 2,
     ) -> list[MemoryOut]:
-        """专门召回极少量高重要性的稳定长期偏好/事实（Profile），与话题相关召回分离。"""
+        """克制型常驻 Profile 召回：仅返回多来源印证(source_count>=2)或极高重要性直接陈述的稳定偏好/事实。"""
         scope_placeholders = ",".join(["?"] * len(scopes))
+        now_iso = datetime.now(timezone.utc).isoformat()
         async with self.db.connect() as conn:
             conn.row_factory = aiosqlite.Row
             cur = await conn.execute(
                 f"""
-                SELECT * FROM memories
-                WHERE character_id = ?
-                  AND status = 'active'
-                  AND scope IN ({scope_placeholders})
-                  AND mem_type IN ('fact', 'preference', 'relationship')
-                  AND importance >= ?
-                  AND evidence_level IN ('direct_statement', 'subtitle')
-                ORDER BY importance DESC, confidence DESC, id DESC
+                SELECT m.*, (SELECT COUNT(*) FROM memory_sources ms WHERE ms.memory_id = m.id) AS source_count
+                FROM memories m
+                WHERE m.character_id = ?
+                  AND m.status = 'active'
+                  AND (m.valid_to = '' OR m.valid_to >= ?)
+                  AND m.scope IN ({scope_placeholders})
+                  AND m.mem_type IN ('fact', 'preference', 'relationship')
+                  AND (
+                      (SELECT COUNT(*) FROM memory_sources ms WHERE ms.memory_id = m.id) >= 2
+                      OR (m.importance >= ? AND m.evidence_level IN ('direct_statement', 'subtitle'))
+                  )
+                ORDER BY source_count DESC, m.importance DESC, m.confidence DESC, m.id DESC
                 LIMIT ?
                 """,
-                [character_id] + list(scopes) + [float(min_importance), limit],
+                [character_id, now_iso] + list(scopes) + [float(min_importance), limit],
             )
             rows = await cur.fetchall()
             return [_row_to_memory(r) for r in rows]
@@ -647,7 +930,12 @@ class Repository:
         async with self.db.connect() as conn:
             conn.row_factory = aiosqlite.Row
             cur = await conn.execute(
-                f"SELECT * FROM memories WHERE {where_sql} ORDER BY id DESC LIMIT ?",
+                f"""
+                SELECT m.*, (SELECT COUNT(*) FROM memory_sources ms WHERE ms.memory_id = m.id) AS source_count
+                FROM memories m
+                WHERE {where_sql}
+                ORDER BY m.id DESC LIMIT ?
+                """,
                 params,
             )
             rows = await cur.fetchall()
