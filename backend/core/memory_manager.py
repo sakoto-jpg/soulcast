@@ -11,6 +11,7 @@ logger = logging.getLogger(__name__)
 @dataclass
 class IngestReport:
     saved: list[MemoryOut] = field(default_factory=list)
+    merged_memories: list[MemoryOut] = field(default_factory=list)
     merged: int = 0
     disputed: int = 0
     superseded: int = 0
@@ -209,7 +210,8 @@ class MemoryManager:
                     content=reviewed.content,
                 )
                 if dup is not None:
-                    attached, _ = await self._merge_into_existing(character_id, dup, reviewed, ts)
+                    attached, merged_mem = await self._merge_into_existing(character_id, dup, reviewed, ts)
+                    report.merged_memories.append(merged_mem)
                     if attached:
                         report.merged += 1
                     else:
@@ -230,7 +232,8 @@ class MemoryManager:
                         target = next((m for m in related if m.id == decision.target_id), None)
 
                         if decision.action == "corroborate" and target is not None:
-                            attached, _ = await self._merge_into_existing(character_id, target, reviewed, ts)
+                            attached, merged_mem = await self._merge_into_existing(character_id, target, reviewed, ts)
+                            report.merged_memories.append(merged_mem)
                             if attached:
                                 report.merged += 1
                             else:

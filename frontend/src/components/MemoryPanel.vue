@@ -610,7 +610,14 @@ async function handleSummarizeToday() {
           </button>
 
           <div class="flex items-center gap-2 text-neutral-500">
-            <button type="button" @click="startEdit(m)" class="hover:text-indigo-600">编辑</button>
+            <button
+              v-if="m.status === 'active' || m.status === 'archived'"
+              type="button"
+              @click="startEdit(m)"
+              class="hover:text-indigo-600"
+            >
+              编辑
+            </button>
             <button
               v-if="m.status === 'active' || m.status === 'archived'"
               type="button"

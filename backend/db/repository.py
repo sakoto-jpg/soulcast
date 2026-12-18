@@ -651,40 +651,91 @@ class Repository:
         status: str | None = None,
         updated_at: str,
     ) -> MemoryOut | None:
-        sets: list[str] = ["updated_at = ?"]
-        params: list = [updated_at]
-        if content is not None:
-            sets.append("content = ?")
-            params.append(content.strip())
-        if scope is not None:
-            sets.append("scope = ?")
-            params.append(scope)
-        if mem_type is not None:
-            sets.append("mem_type = ?")
-            params.append(mem_type)
-        if importance is not None:
-            sets.append("importance = ?")
-            params.append(max(0.0, min(1.0, float(importance))))
-        if event_at is not None:
-            sets.append("event_at = ?")
-            params.append(event_at.strip())
-        if valid_to is not None:
-            sets.append("valid_to = ?")
-            params.append(valid_to.strip())
-        if status is not None:
-            sets.append("status = ?")
-            params.append(status)
+        """在单事务内按状态机约束执行原地微调；若修改了正文，追加一条 manual 修正来源以保持证据链一致。"""
+        if status is not None and status not in ("active", "archived"):
+            raise ValueError(f"Unsupported target status for PATCH: {status}")
 
-        params.extend([memory_id, character_id])
-        async with self.db.connect() as conn:
+        async with aiosqlite.connect(self.db.db_path, isolation_level=None) as conn:
             conn.row_factory = aiosqlite.Row
-            cur = await conn.execute(
-                f"UPDATE memories SET {', '.join(sets)} WHERE id = ? AND character_id = ?",
-                params,
-            )
-            if cur.rowcount == 0:
-                return None
-            await conn.commit()
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = await conn.execute(
+                    "SELECT id, status, content FROM memories WHERE id = ? AND character_id = ?",
+                    (memory_id, character_id),
+                )
+                existing = await cur.fetchone()
+                if existing is None:
+                    await conn.execute("ROLLBACK")
+                    return None
+                if existing["status"] not in ("active", "archived"):
+                    raise ValueError(
+                        f"Memory {memory_id} in status '{existing['status']}' cannot be edited directly"
+                    )
+
+                sets: list[str] = ["updated_at = ?"]
+                params: list = [updated_at]
+                content_changed = False
+                new_content_clean = ""
+                if content is not None:
+                    new_content_clean = content.strip()
+                    sets.append("content = ?")
+                    params.append(new_content_clean)
+                    content_changed = new_content_clean != (existing["content"] or "")
+                if scope is not None:
+                    sets.append("scope = ?")
+                    params.append(scope)
+                if mem_type is not None:
+                    sets.append("mem_type = ?")
+                    params.append(mem_type)
+                if importance is not None:
+                    sets.append("importance = ?")
+                    params.append(max(0.0, min(1.0, float(importance))))
+                if event_at is not None:
+                    sets.append("event_at = ?")
+                    params.append(event_at.strip())
+                if valid_to is not None:
+                    sets.append("valid_to = ?")
+                    params.append(valid_to.strip())
+                if status is not None:
+                    sets.append("status = ?")
+                    params.append(status)
+
+                params.extend([memory_id, character_id])
+                upd = await conn.execute(
+                    f"""
+                    UPDATE memories
+                    SET {', '.join(sets)}
+                    WHERE id = ? AND character_id = ? AND status IN ('active', 'archived')
+                    """,
+                    params,
+                )
+                if upd.rowcount != 1:
+                    raise ValueError(f"Concurrent status conflict updating memory {memory_id}")
+
+                if content_changed:
+                    await conn.execute(
+                        """
+                        INSERT OR IGNORE INTO memory_sources (
+                            memory_id, character_id, source_type, source_ref,
+                            evidence_level, observed_at, snippet, metadata_json, created_at
+                        )
+                        VALUES (?, ?, 'manual', ?, 'direct_statement', ?, ?, ?, ?)
+                        """,
+                        (
+                            memory_id,
+                            character_id,
+                            f"manual:patch:{memory_id}:{updated_at}",
+                            updated_at,
+                            new_content_clean[:300],
+                            json.dumps({"edit_type": "in_place_patch"}, ensure_ascii=False),
+                            updated_at,
+                        ),
+                    )
+                await conn.execute("COMMIT")
+            except Exception:
+                await conn.execute("ROLLBACK")
+                raise
+
             cur2 = await conn.execute(
                 """
                 SELECT m.*, (SELECT COUNT(*) FROM memory_sources ms WHERE ms.memory_id = m.id) AS source_count
@@ -718,8 +769,10 @@ class Repository:
                 if row is None:
                     await conn.execute("ROLLBACK")
                     return None
-                if row["status"] == "deleted":
-                    raise ValueError(f"Memory {memory_id} is deleted")
+                if row["status"] != "disputed":
+                    raise ValueError(
+                        f"Memory {memory_id} is not disputed (status={row['status']})"
+                    )
 
                 try:
                     meta = json.loads(row["metadata_json"] or "{}")
@@ -733,14 +786,16 @@ class Repository:
                 meta["resolved_at"] = updated_at
                 meta["resolution"] = resolution
 
-                await conn.execute(
+                upd_self = await conn.execute(
                     """
                     UPDATE memories
                     SET status = 'active', metadata_json = ?, updated_at = ?
-                    WHERE id = ? AND character_id = ?
+                    WHERE id = ? AND character_id = ? AND status = 'disputed'
                     """,
                     (json.dumps(meta, ensure_ascii=False), updated_at, memory_id, character_id),
                 )
+                if upd_self.rowcount != 1:
+                    raise ValueError(f"Concurrent resolve conflict on memory {memory_id}")
 
                 for pid in peer_ids:
                     pcur = await conn.execute(
@@ -815,6 +870,7 @@ class Repository:
                 return cur.rowcount > 0
 
         async with aiosqlite.connect(self.db.db_path, isolation_level=None) as conn:
+            conn.row_factory = aiosqlite.Row
             await conn.execute("BEGIN IMMEDIATE")
             try:
                 cur = await conn.execute(
@@ -824,6 +880,66 @@ class Repository:
                 if await cur.fetchone() is None:
                     await conn.execute("ROLLBACK")
                     return False
+
+                # P1-04(1): 清理指向该记忆的 supersedes_id 悬空外键引用
+                child_cur = await conn.execute(
+                    "SELECT id, metadata_json FROM memories WHERE character_id = ? AND supersedes_id = ?",
+                    (character_id, memory_id),
+                )
+                for crow in await child_cur.fetchall():
+                    try:
+                        cmeta = json.loads(crow["metadata_json"] or "{}")
+                        if not isinstance(cmeta, dict):
+                            cmeta = {}
+                    except Exception:
+                        cmeta = {}
+                    cmeta["superseded_deleted"] = True
+                    await conn.execute(
+                        """
+                        UPDATE memories
+                        SET supersedes_id = NULL, metadata_json = ?, updated_at = ?
+                        WHERE id = ? AND character_id = ?
+                        """,
+                        (json.dumps(cmeta, ensure_ascii=False), ts, crow["id"], character_id),
+                    )
+
+                # P1-04(2): 清理同角色 disputed 冲突对端中的悬空 conflict_with 引用；若无剩余冲突对端则恢复 active
+                peer_cur = await conn.execute(
+                    """
+                    SELECT id, status, metadata_json FROM memories
+                    WHERE character_id = ? AND id != ? AND status = 'disputed'
+                    """,
+                    (character_id, memory_id),
+                )
+                for prow in await peer_cur.fetchall():
+                    try:
+                        pmeta = json.loads(prow["metadata_json"] or "{}")
+                        if not isinstance(pmeta, dict):
+                            pmeta = {}
+                    except Exception:
+                        pmeta = {}
+                    conflicts = list(pmeta.get("conflict_with") or [])
+                    if memory_id not in conflicts:
+                        continue
+                    remaining = [x for x in conflicts if x != memory_id]
+                    if remaining:
+                        pmeta["conflict_with"] = remaining
+                        new_status = prow["status"]
+                    else:
+                        pmeta.pop("conflict_with", None)
+                        pmeta.pop("conflict_reason", None)
+                        pmeta["resolved_at"] = ts
+                        pmeta["resolution"] = "peer_deleted"
+                        new_status = "active"
+                    await conn.execute(
+                        """
+                        UPDATE memories
+                        SET status = ?, metadata_json = ?, updated_at = ?
+                        WHERE id = ? AND character_id = ?
+                        """,
+                        (new_status, json.dumps(pmeta, ensure_ascii=False), ts, prow["id"], character_id),
+                    )
+
                 await conn.execute(
                     "DELETE FROM memory_sources WHERE memory_id = ? AND character_id = ?",
                     (memory_id, character_id),

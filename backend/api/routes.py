@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
+import re
 from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
@@ -217,6 +219,9 @@ async def create_memory(request: Request, body: CreateMemoryIn) -> MemoryOut:
     if len(content) < 2:
         raise HTTPException(status_code=400, detail="记忆内容过短")
     ts = datetime.now(timezone.utc).isoformat()
+    # 对相同主体+规范化文本生成稳定 source_ref，避免重复点击保存被当成多份独立证据虚增置信度
+    norm_key = re.sub(r"[\s，。！？!?,.;；：:\"'“”‘’]+", "", content).lower()
+    stable_hash = hashlib.sha1(f"{body.scope}:{norm_key}".encode("utf-8")).hexdigest()[:12]
     attribution = {
         "self": "character_self",
         "user": "user",
@@ -230,7 +235,7 @@ async def create_memory(request: Request, body: CreateMemoryIn) -> MemoryOut:
         event_at=body.event_at.strip(),
         observed_at=ts,
         source_type="manual",
-        source_ref=f"manual:{ts}",
+        source_ref=f"manual:{body.scope}:{stable_hash}",
         attribution=attribution,
         evidence_level="direct_statement",
         confidence=0.95,
@@ -240,10 +245,8 @@ async def create_memory(request: Request, body: CreateMemoryIn) -> MemoryOut:
     report = await mm.ingest_candidates_with_report(cid, [cand], now_iso=ts)
     if report.saved:
         return report.saved[0]
-    # 若与已有记忆精确重复而被合并，返回合并后的最新记录
-    dup = await request.app.state.repo.find_duplicate_memory(cid, body.scope, content)
-    if dup is not None:
-        return dup
+    if report.merged_memories:
+        return report.merged_memories[0]
     raise HTTPException(status_code=400, detail="记忆未能写入，请检查内容是否有效")
 
 
@@ -258,6 +261,12 @@ async def update_memory(
     existing = await repo.get_memory(cid, memory_id)
     if existing is None or existing.status == "deleted":
         raise HTTPException(status_code=404, detail="Memory not found")
+
+    if existing.status not in ("active", "archived"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"当前状态（{existing.status}）不允许直接编辑或恢复，请使用冲突裁决或查看历史版本",
+        )
 
     ts = datetime.now(timezone.utc).isoformat()
     if body.as_supersede:
@@ -293,18 +302,21 @@ async def update_memory(
 
     if body.content is not None and len(body.content.strip()) < 2:
         raise HTTPException(status_code=400, detail="记忆内容过短")
-    updated = await repo.update_memory(
-        cid,
-        memory_id,
-        content=body.content,
-        scope=body.scope,
-        mem_type=body.mem_type,
-        importance=body.importance,
-        event_at=body.event_at,
-        valid_to=body.valid_to,
-        status=body.status,
-        updated_at=ts,
-    )
+    try:
+        updated = await repo.update_memory(
+            cid,
+            memory_id,
+            content=body.content,
+            scope=body.scope,
+            mem_type=body.mem_type,
+            importance=body.importance,
+            event_at=body.event_at,
+            valid_to=body.valid_to,
+            status=body.status,
+            updated_at=ts,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail="Memory not found")
     return updated

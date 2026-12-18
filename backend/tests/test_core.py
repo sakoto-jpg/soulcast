@@ -1866,6 +1866,187 @@ async def test_m3_b_memory_governance_apis(tmp_path: Path):
         assert all(m.id != c_new.id for m in await repo.recall_relevant("tiandou", "香菜"))
 
 
+@pytest.mark.asyncio
+async def test_m3_b_governance_hardening_regressions(tmp_path: Path):
+    """覆盖 M3-B 审计报告全部 4 项 P1 边界回归：重复手动录入、状态机约束、原地编辑留痕与硬删引用清理。"""
+    from datetime import datetime, timezone
+    from fastapi.testclient import TestClient
+    from backend.config import Settings
+    from backend.core.memory_consolidator import ConsolidationDecision, MemoryConsolidator
+    from backend.main import create_app
+
+    custom = Settings(
+        data_dir=tmp_path / "m3b_hardening",
+        characters_dir=CHARACTERS_DIR,
+        llm_api_key="test-key",
+    )
+    custom.ensure_dirs()
+    app = create_app(custom_settings=custom, enable_scheduler=False)
+
+    with TestClient(app) as client:
+        # [P1-01] 手动重复新增相同内容不抛 500，且幂等不虚增 source_count/confidence
+        r1 = client.post(
+            "/api/memories",
+            json={
+                "character_id": "tiandou",
+                "scope": "user",
+                "mem_type": "fact",
+                "content": "用户住在上海浦东",
+                "importance": 0.8,
+            },
+        )
+        assert r1.status_code == 200
+        first_mem = r1.json()
+        assert first_mem["source_count"] == 1
+
+        r1_dup = client.post(
+            "/api/memories",
+            json={
+                "character_id": "tiandou",
+                "scope": "user",
+                "mem_type": "fact",
+                "content": "用户住在上海浦东！",
+                "importance": 0.8,
+            },
+        )
+        assert r1_dup.status_code == 200
+        assert r1_dup.json()["id"] == first_mem["id"]
+        assert r1_dup.json()["source_count"] == 1  # 稳定 source_ref 幂等跳过，不刷高来源数
+
+        # 语义合并（Consolidator 返回 corroborate）同样正常返回目标记忆而非 400/500
+        class CorroborateConsolidator(MemoryConsolidator):
+            async def evaluate(self, candidate, existing):
+                return ConsolidationDecision(
+                    action="corroborate",
+                    target_id=first_mem["id"],
+                    reason="语义等价",
+                )
+
+        app.state.memory_manager.consolidator = CorroborateConsolidator(None)
+        r1_sem = client.post(
+            "/api/memories",
+            json={
+                "character_id": "tiandou",
+                "scope": "user",
+                "mem_type": "fact",
+                "content": "对方目前定居在上海浦东新区",
+                "importance": 0.8,
+            },
+        )
+        assert r1_sem.status_code == 200
+        assert r1_sem.json()["id"] == first_mem["id"]
+        assert r1_sem.json()["source_count"] == 2
+        app.state.memory_manager.consolidator = None
+
+        # [P1-03] 原地编辑修改正文后，保留原来源并追加 manual 修正来源
+        patch_res = client.patch(
+            f"/api/memories/{first_mem['id']}",
+            json={
+                "character_id": "tiandou",
+                "content": "用户目前住在上海浦东张江",
+            },
+        )
+        assert patch_res.status_code == 200
+        assert patch_res.json()["source_count"] == 3
+        srcs = client.get(
+            f"/api/memories/{first_mem['id']}/sources",
+            params={"character_id": "tiandou"},
+        ).json()
+        assert len(srcs) == 3
+        assert any("张江" in s["snippet"] and s["source_type"] == "manual" for s in srcs)
+        assert any("用户住在上海浦东" in s["snippet"] for s in srcs)
+
+        # [P1-02] 状态机约束：superseded 不允许 PATCH 恢复，非 disputed 不允许 resolve
+        sup_res = client.patch(
+            f"/api/memories/{first_mem['id']}",
+            json={
+                "character_id": "tiandou",
+                "content": "用户搬到了上海徐汇",
+                "as_supersede": True,
+            },
+        )
+        assert sup_res.status_code == 200
+        new_ver = sup_res.json()
+        assert new_ver["supersedes_id"] == first_mem["id"]
+
+        # 试图把已 superseded 的旧记忆重新激活 -> 必须被拒绝（400）
+        bad_reactivate = client.patch(
+            f"/api/memories/{first_mem['id']}",
+            json={"character_id": "tiandou", "status": "active"},
+        )
+        assert bad_reactivate.status_code == 400
+
+        # 对 active/superseded 调用 resolve -> 必须被拒绝（400）
+        bad_resolve_active = client.post(
+            f"/api/memories/{new_ver['id']}/resolve",
+            json={"character_id": "tiandou", "resolution": "keep_this"},
+        )
+        assert bad_resolve_active.status_code == 400
+        bad_resolve_sup = client.post(
+            f"/api/memories/{first_mem['id']}/resolve",
+            json={"character_id": "tiandou", "resolution": "keep_this"},
+        )
+        assert bad_resolve_sup.status_code == 400
+
+        # [P1-04(1)] 硬删除被新版本引用的旧记忆 -> 新版本 supersedes_id 清零且标记 superseded_deleted
+        del_old = client.delete(
+            f"/api/memories/{first_mem['id']}",
+            params={"character_id": "tiandou", "hard": "true"},
+        )
+        assert del_old.status_code == 200
+        repo = app.state.repo
+        child_after = await repo.get_memory("tiandou", new_ver["id"])
+        assert child_after is not None
+        assert child_after.supersedes_id is None
+        assert child_after.metadata.get("superseded_deleted") is True
+
+        # [P1-04(2)] 硬删除冲突对中的一条 -> 另一条移除悬空 conflict_with 并自动恢复 active
+        ts = datetime.now(timezone.utc).isoformat()
+        d_a = await repo.add_memory(
+            character_id="tiandou",
+            mem_type="preference",
+            content="早上只喝豆浆",
+            created_at=ts,
+            scope="self",
+            source_type="chat",
+            attribution="character_self",
+            evidence_level="direct_statement",
+        )
+        d_b = await repo.create_disputed_pair_atomic(
+            character_id="tiandou",
+            existing_memory_id=d_a.id,
+            mem_type="preference",
+            content="早上只喝牛奶不喝豆浆",
+            created_at=ts,
+            scope="self",
+            source_type="chat",
+            attribution="character_self",
+            evidence_level="direct_statement",
+            reason="早餐饮品冲突",
+        )
+        # disputed 状态下禁止普通 PATCH 绕过裁决
+        assert (
+            client.patch(
+                f"/api/memories/{d_a.id}",
+                json={"character_id": "tiandou", "status": "active"},
+            ).status_code
+            == 400
+        )
+
+        # 硬删除 d_b -> d_a 自动清理 conflict_with 并恢复 active
+        del_b = client.delete(
+            f"/api/memories/{d_b.id}",
+            params={"character_id": "tiandou", "hard": "true"},
+        )
+        assert del_b.status_code == 200
+        d_a_after = await repo.get_memory("tiandou", d_a.id)
+        assert d_a_after is not None
+        assert d_a_after.status == "active"
+        assert "conflict_with" not in d_a_after.metadata
+        assert d_a_after.metadata.get("resolution") == "peer_deleted"
+
+
+
 
 
 

@@ -12,6 +12,7 @@
 | TD-04 | `backend/db` (`repository.py`) | 长期记忆采用 SQLite FTS5 `trigram` + `LIKE` 关键词召回，无语义向量检索 | 跨词同义表达（如“烤串” vs “烧烤”）可能漏召回 | 当对话积累数月、记忆条数超过数百条时再评估是否引入轻量向量检索 |
 | TD-05 | 跨仓库依赖 (`ha-wyoming-tts`) | 显式情绪透传依赖在 `/root/Speech-based_reasoning/deploy/wyoming-tts/server.py` 中新增的 `emotion` query 参数支持 | 若下游重建或还原该文件，情绪路由会静默降级为关键词/标点自动推断，但不影响可用性 | 保持该改动已纳入 `Speech-based_reasoning` 仓库版本管理 |
 | TD-07 | `backend/db` (`repository.py`) | `attach_memory_source()` 当前按 `(source_type, source_ref)` 计数并固定微调置信度，尚未对同场直播的不同转载切片做来源独立性分组 | 同场直播若被多个切片反复转载，可能导致单条记忆的 `source_count` 与置信度略偏高 | 后续 M3-B/M3-C 演进或冲浪规模扩大时引入底层素材分组标识 |
+| TD-08 | `backend/api` & `frontend` (`MemoryPanel.vue`) | 手动录入记忆当前复用 `evidence_level="direct_statement"`；前端记忆列表固定拉取最近 150 条并在本地过滤搜索，未接入分页与后端 `q` 检索 | 人工录入与角色原话的证据语义尚未细分；单角色记忆超过 150 条后旧记录需分页才能检索 | 记忆条数增长至数百条或进入 M3-C 时补充 `manual_verified` 证据类型与游标分页/服务端搜索 |
 
 ## 已关闭条目
 
