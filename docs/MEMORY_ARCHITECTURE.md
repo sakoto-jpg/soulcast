@@ -326,25 +326,25 @@ Memory & Identity 是 SoulCast Core 内部的核心业务模块。第一阶段�
 
 ### M0：数据模型与兼容迁移（P0）
 
-- [ ] 扩展 memories 字段：scope、类型、来源、时间、归属、证据、置信度、重要性、状态和新旧关系。
-- [ ] 为旧数据提供幂等迁移，不丢失现有每日摘要和事实记忆。
-- [ ] 扩展 Pydantic 模型与 Repository，所有操作保持 character_id 隔离。
-- [ ] 统一定义记忆类型、scope、来源和证据等级。
+- [x] 扩展 memories 字段：scope、类型、来源、时间、归属、证据、置信度、重要性、状态和新旧关系。
+- [x] 为旧数据提供幂等迁移，不丢失现有每日摘要和事实记忆。
+- [x] 扩展 Pydantic 模型与 Repository，所有操作保持 character_id 隔离。
+- [x] 统一定义记忆类型、scope、来源和证据等级。
 
 ### M1：B 站 Self Memory 接入（P0）
 
-- [ ] surf_items 保留发布时间等来源元数据。
-- [ ] 区分角色本人账号、其他回放账号、第三方剪辑与搜索结果。
-- [ ] 从 L1/L2/L3 内容中区分角色本人发言、其他参与者和观众评论。
-- [ ] SurfEngine 输出记忆候选，由 Memory Manager 审核后写入 self 或 external_perception。
-- [ ] 长期记忆保留对 surf_items 和原始 B 站内容的引用。
+- [x] surf_items 保留发布时间等来源元数据。
+- [x] 区分角色本人账号、其他回放账号、第三方剪辑与搜索结果。
+- [x] 从 L1/L2/L3 内容中区分角色本人发言、其他参与者和观众评论。
+- [x] SurfEngine 输出记忆候选，由 Memory Manager 审核后写入 self 或 external_perception。
+- [x] 长期记忆保留对 surf_items 和原始 B 站内容的引用。
 
 ### M2：对话记忆与分区召回（P0）
 
-- [ ] 将聊天候选按 self / user / shared 分类。
-- [ ] PromptBuilder 支持分主体注入与 token 预算。
-- [ ] 继续用 FTS5 提供关键词检索，建立统一召回接口。
-- [ ] 保留近期消息上下文，不让长期记忆替代短期工作上下文。
+- [x] 将聊天候选按 self / user / shared 分类。
+- [x] PromptBuilder 支持分主体注入与 token 预算。
+- [x] 继续用 FTS5 提供关键词检索，建立统一召回接口。
+- [x] 保留近期消息上下文，不让长期记忆替代短期工作上下文。
 
 ### M3：记忆整理与动态认知（P1）
 

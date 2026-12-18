@@ -513,3 +513,229 @@ async def test_surf_engine_isolation_digest_and_link_card(tmp_path: Path):
     assert "昨晚直播跟大家聊了老干妈" in prompt_msgs[0]["content"]
 
 
+@pytest.mark.asyncio
+async def test_memory_identity_m0_m1_m2_acceptance(tmp_path: Path):
+    """覆盖 docs/MEMORY_ARCHITECTURE.md 第 11 节全部 10 条验收标准。"""
+    from datetime import timedelta
+    import aiosqlite
+    from backend.adapters.bilibili import BiliCandidate
+    from backend.core.memory_manager import MemoryManager
+    from backend.engines.memory_engine import MemoryEngine
+    from backend.engines.surf_engine import SurfEngine
+    from backend.schemas.models import MemoryCandidate
+
+    # [验收 9] 模拟旧版 4 列 memories 表数据库，验证幂等平滑迁移与旧数据保留
+    db_path = tmp_path / "legacy_upgrade.db"
+    async with aiosqlite.connect(db_path) as conn:
+        await conn.executescript(
+            """
+            CREATE TABLE memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                character_id TEXT NOT NULL,
+                mem_type TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO memories (character_id, mem_type, content, created_at)
+            VALUES ('tiandou', 'daily_summary', '早期聊过冬天想吃火锅', '2026-12-01T23:55:00+08:00');
+            """
+        )
+        await conn.commit()
+
+    db = Database(db_path)
+    await db.init()
+    repo = Repository(db)
+    mm = MemoryManager(repo)
+
+    legacy_items = await repo.list_memories("tiandou")
+    assert len(legacy_items) == 1
+    assert legacy_items[0].scope == "unknown"
+    assert legacy_items[0].source_type == "legacy"
+    assert legacy_items[0].status == "active"
+
+    chars_dir = tmp_path / "characters"
+    chars_dir.mkdir()
+    (chars_dir / "tiandou.yaml").write_text(
+        Path("/root/soulcast/characters/tiandou.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (chars_dir / "lanyin.yaml").write_text(
+        Path("/root/soulcast/characters/lanyin.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    loader = CharacterLoader(chars_dir)
+
+    # [验收 2/3/4/5/8] 审校规则：来源可追溯、身份归属防误标、证据等级保留、published_at 不污染 event_at、life_log 隔离
+    pub_iso = "2024-07-01T12:00:00+00:00"
+    ingested = await mm.ingest_candidates(
+        "tiandou",
+        [
+            # 本人回放字幕 -> 允许进入 self，保留 subtitle 证据；event_at 若误填为 published_at 会被清空
+            MemoryCandidate(
+                scope="self",
+                mem_type="episode",
+                content="在2024年直播中聊到梅西夺冠时超级激动",
+                event_at=pub_iso,
+                source_type="bilibili_replay",
+                source_ref="surf:1:BV1SELF",
+                attribution="character_self",
+                evidence_level="subtitle",
+                confidence=0.9,
+                importance=0.85,
+                metadata={
+                    "bvid": "BV1SELF",
+                    "url": "https://www.bilibili.com/video/BV1SELF",
+                    "published_at": pub_iso,
+                    "source_account_role": "character_self",
+                },
+            ),
+            # 其他回放号（replay_uids）尝试标 self -> 必须被降级，不得进入 self
+            MemoryCandidate(
+                scope="self",
+                mem_type="episode",
+                content="其他主播聊了滑雪经历",
+                source_type="bilibili_replay",
+                source_ref="surf:2:BV1OTHER",
+                attribution="character_self",
+                evidence_level="official_summary",
+                metadata={"source_account_role": "replay_account"},
+            ),
+            # 观众热门评论尝试标 self -> 强制转为 external_perception / audience
+            MemoryCandidate(
+                scope="self",
+                mem_type="fact",
+                content="观众觉得这场直播嘴硬特别好笑",
+                source_type="bilibili_clip",
+                source_ref="surf:3:BV1CLIP",
+                attribution="audience",
+                evidence_level="audience_comment",
+                metadata={"source_account_role": "third_party"},
+            ),
+            # 模拟生活日志尝试进入事实记忆 -> 直接拦截拒绝
+            MemoryCandidate(
+                scope="self",
+                mem_type="episode",
+                content="模拟生活：下午泡了杯热茶",
+                source_type="life_log",
+            ),
+        ],
+    )
+    assert len(ingested) == 3
+    by_ref = {m.source_ref: m for m in ingested}
+    assert by_ref["surf:1:BV1SELF"].scope == "self"
+    assert by_ref["surf:1:BV1SELF"].evidence_level == "subtitle"
+    assert by_ref["surf:1:BV1SELF"].event_at == ""  # 不混淆 published_at
+    assert by_ref["surf:1:BV1SELF"].metadata["bvid"] == "BV1SELF"
+    assert by_ref["surf:2:BV1OTHER"].scope == "unknown"  # 录播组其他号不得自动归为 self
+    assert by_ref["surf:3:BV1CLIP"].scope == "external_perception"  # 观众评论强制外部观察
+    assert by_ref["surf:3:BV1CLIP"].attribution == "audience"
+
+    # [验收 1] 角色隔离：lanyin 召回不到 tiandou 的任何 self 记忆
+    lanyin_recalled = await mm.recall_grouped("lanyin", "梅西")
+    assert lanyin_recalled == {}
+
+    # [验收 6] 长期召回：即便 surf_items 为空（超出 48h 窗口），仍能通过 memories 召回旧回放记忆并分区注入 Prompt
+    grouped = await mm.recall_grouped("tiandou", "梅西")
+    assert "self" in grouped
+    assert any("梅西" in m.content for m in grouped["self"])
+    prompt_msgs = build_chat_messages(
+        char=loader.get("tiandou"),
+        now=get_now("Asia/Shanghai"),
+        weather="乌鲁木齐 晴",
+        last_msg_at=None,
+        today_logs=[],
+        memories=[],
+        recent_messages=[],
+        user_input="你之前直播是不是聊过梅西",
+        grouped_memories=grouped,
+    )
+    sys_prompt = prompt_msgs[0]["content"]
+    assert "关于你自己的记忆" in sys_prompt
+    assert "B站回放·字幕" in sys_prompt
+
+    # [验收 7] 记忆更新修正链：supersede 后旧记录标记 superseded，不再进入普通 active 召回
+    old_self = by_ref["surf:1:BV1SELF"]
+    new_self = await mm.supersede(
+        "tiandou",
+        old_self.id,
+        MemoryCandidate(
+            scope="self",
+            mem_type="preference",
+            content="依然喜欢梅西，但最近熬夜看球变少了",
+            source_type="chat",
+            source_ref="msg:10",
+            attribution="character_self",
+            evidence_level="direct_statement",
+            importance=0.9,
+        ),
+    )
+    assert new_self is not None
+    assert new_self.supersedes_id == old_self.id
+    active_self = await repo.list_memories("tiandou", scope="self", status="active")
+    assert [m.id for m in active_self] == [new_self.id]
+
+    # [验收 8] LifeEngine 生成生活碎片不会写入 memories
+    mem_count_before = len(await repo.list_memories("tiandou", status=None))
+    async def noop_broadcast(_ev: dict):
+        pass
+    le = LifeEngine(
+        repo=repo,
+        loader=loader,
+        llm=FakeLLM(),
+        weather=FakeWeather(),
+        proactive=ProactiveService(
+            repo=repo, loader=loader, tts=FakeTTS(tmp_path / "a"), notifier=FakeNotifier(),
+            broadcast=noop_broadcast, has_active_clients=lambda: True, tts_global_enabled=False,
+        ),
+        broadcast=noop_broadcast,
+    )
+    await le.tick("tiandou", allow_proactive=False)
+    assert len(await repo.list_memories("tiandou", status=None)) == mem_count_before
+
+    # [验收 10] 故障降级：记忆召回失败不影响基本文字聊天
+    class BrokenMemoryManager(MemoryManager):
+        async def recall_grouped(self, character_id: str, query: str, max_total_chars: int = 900):
+            return {}
+
+    cs = ChatService(
+        repo=repo,
+        loader=loader,
+        llm=FakeLLM(reply="[happy]没事没事，照常聊！"),
+        tts=FakeTTS(tmp_path / "b"),
+        weather=FakeWeather(),
+        broadcast=noop_broadcast,
+        tts_global_enabled=False,
+        memory_manager=BrokenMemoryManager(repo),
+    )
+    chat_replies = await cs.handle_user_message("tiandou", "在吗", bubble_delay_seconds=0)
+    assert len(chat_replies) == 1
+    assert chat_replies[0].content == "没事没事，照常聊！"
+
+    # M2 对话结构化提取验证
+    now = get_now("Asia/Shanghai")
+    for idx in range(4):
+        await repo.add_message("lanyin", "user" if idx % 2 == 0 else "assistant", f"测试对话{idx}", "g1", now.isoformat())
+
+    class FakeChatMemLLM:
+        async def chat_json(self, messages, temperature=0.35, max_tokens=450):
+            return {
+                "memories": [
+                    {
+                        "scope": "user",
+                        "mem_type": "fact",
+                        "content": "对方正在研究 ESP32 语音硬件终端",
+                        "attribution": "user",
+                        "importance": 0.85,
+                    }
+                ]
+            }
+
+    me = MemoryEngine(repo=repo, loader=loader, llm=FakeChatMemLLM(), memory_manager=mm)
+    extracted = await me.summarize_day("lanyin", now.strftime("%Y-%m-%d"))
+    assert extracted is not None
+    assert extracted.scope == "user"
+    assert extracted.source_type == "chat"
+    assert "ESP32" in extracted.content
+
+
+

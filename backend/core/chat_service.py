@@ -6,6 +6,7 @@ from backend.adapters.llm import LLMAdapter
 from backend.adapters.tts_gptsovits import GPTSoVITSAdapter, clean_text_for_tts
 from backend.adapters.weather import WeatherAdapter
 from backend.core.character_loader import CharacterLoader
+from backend.core.memory_manager import MemoryManager
 from backend.core.prompt_builder import (
     build_chat_messages,
     get_now,
@@ -32,6 +33,7 @@ class ChatService:
         broadcast: BroadcastFn,
         tts_global_enabled: bool = True,
         get_user_schedule: Callable[[], UserSchedule] | None = None,
+        memory_manager: MemoryManager | None = None,
     ):
         self.repo = repo
         self.loader = loader
@@ -41,6 +43,7 @@ class ChatService:
         self.broadcast = broadcast
         self.tts_global_enabled = tts_global_enabled
         self.get_user_schedule = get_user_schedule
+        self.memory_manager = memory_manager or MemoryManager(repo)
 
     async def is_tts_enabled(self) -> bool:
         val = await self.repo.get_state("tts_enabled")
@@ -77,11 +80,11 @@ class ChatService:
         await self.broadcast({"type": "typing", "data": {"character_id": character_id, "typing": True}})
 
         try:
-            # 2. 收集实时上下文（天气、今日生活日志、相关记忆、最近对话、近期 B 站见闻）
-            weather_str, today_logs, memories, recent, recent_surf = await asyncio.gather(
+            # 2. 收集实时上下文（天气、今日生活日志、分主体长期记忆、最近对话、近期 B 站见闻）
+            weather_str, today_logs, grouped_memories, recent, recent_surf = await asyncio.gather(
                 self.weather.get_summary(char.meta.location),
                 self.repo.list_life_logs(character_id, now.strftime("%Y-%m-%d")),
-                self.repo.search_memories(character_id, text, limit=4),
+                self.memory_manager.recall_grouped(character_id, text),
                 self.repo.list_messages(character_id, limit=24),
                 self.repo.list_recent_surf_items(character_id, hours=48, limit=5),
             )
@@ -100,11 +103,12 @@ class ChatService:
                 weather=weather_str,
                 last_msg_at=last_msg_at,
                 today_logs=today_logs,
-                memories=memories,
+                memories=[],
                 recent_messages=history_before_current,
                 user_input=text,
                 user_schedule_context=user_sched_ctx,
                 recent_surf=recent_surf,
+                grouped_memories=grouped_memories,
             )
 
             # 3. 调用 LLM 流式生成口语回复，每产出一个完整气泡立刻落库、推送并触发流式 TTS

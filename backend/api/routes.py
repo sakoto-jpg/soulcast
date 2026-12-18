@@ -170,10 +170,12 @@ async def trigger_life_log(request: Request, body: TriggerLifeIn) -> LifeLogOut:
 async def list_memories(
     request: Request,
     character_id: str | None = None,
+    scope: str | None = None,
+    status: str | None = "active",
     limit: int = Query(default=20, ge=1, le=100),
 ) -> list[MemoryOut]:
     cid = character_id or request.app.state.settings.default_character_id
-    return await request.app.state.repo.list_memories(cid, limit=limit)
+    return await request.app.state.repo.list_memories(cid, limit=limit, scope=scope, status=status)
 
 
 @router.post("/memories/summarize")

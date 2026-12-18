@@ -109,6 +109,34 @@ def split_emotion_bubbles(
     return parsed_parts
 
 
+_MEMORY_SOURCE_LABELS = {
+    "bilibili_replay": "B站回放",
+    "bilibili_video": "B站投稿",
+    "bilibili_dynamic": "B站动态",
+    "bilibili_clip": "B站切片",
+    "chat": "聊天",
+    "manual": "手动记录",
+    "legacy": "早期记录",
+}
+
+_MEMORY_EVIDENCE_HINTS = {
+    "direct_statement": "",
+    "subtitle": "字幕",
+    "official_summary": "AI总结/非原话",
+    "metadata": "简介/元数据",
+    "audience_comment": "观众评价",
+    "inference": "推断/仅供参考",
+}
+
+
+def _format_memory_line(m: MemoryOut) -> str:
+    date_part = (m.event_at or m.observed_at or m.created_at)[:10]
+    src_label = _MEMORY_SOURCE_LABELS.get(m.source_type, m.source_type or "记录")
+    ev_hint = _MEMORY_EVIDENCE_HINTS.get(m.evidence_level, "")
+    tag = f"{src_label}·{ev_hint}" if ev_hint else src_label
+    return f"- ({date_part} | {tag}) {m.content}"
+
+
 def build_system_prompt(
     char: CharacterConfig,
     now: datetime,
@@ -118,6 +146,7 @@ def build_system_prompt(
     memories: list[MemoryOut],
     user_schedule_context: str = "",
     recent_surf: list[SurfItemOut] | None = None,
+    grouped_memories: dict[str, list[MemoryOut]] | None = None,
 ) -> str:
     sections: list[str] = []
 
@@ -201,9 +230,21 @@ def build_system_prompt(
             + "\n".join(surf_lines)
         )
 
-    # 7. 相关历史记忆
-    if memories:
-        mem_lines = [f"- ({m.created_at[:10]}) {m.content}" for m in memories]
+    # 7. 相关长期记忆（优先按主体 scope 分区注入）
+    if grouped_memories:
+        scope_headers = [
+            ("self", "# 关于你自己的记忆（Self Memory，可自然呼应过往经历）"),
+            ("user", "# 关于对方的记忆（User Memory）"),
+            ("shared", "# 你们共同经历的事情（Shared Memory）"),
+            ("external_perception", "# 外界/观众对你的评价（仅作外部观察，不等同于你自己的真实认知）"),
+            ("unknown", "# 你们聊过的早期记忆"),
+        ]
+        for scope_key, header in scope_headers:
+            items = grouped_memories.get(scope_key) or []
+            if items:
+                sections.append(header + "\n" + "\n".join(_format_memory_line(m) for m in items))
+    elif memories:
+        mem_lines = [_format_memory_line(m) for m in memories]
         sections.append("# 你们聊过的相关记忆\n" + "\n".join(mem_lines))
 
     # 7. 输出协议与最高优先级红线（放在末尾增强遵循度）
@@ -240,6 +281,7 @@ def build_chat_messages(
     user_input: str,
     user_schedule_context: str = "",
     recent_surf: list[SurfItemOut] | None = None,
+    grouped_memories: dict[str, list[MemoryOut]] | None = None,
 ) -> list[dict[str, str]]:
     system_prompt = build_system_prompt(
         char=char,
@@ -250,6 +292,7 @@ def build_chat_messages(
         memories=memories,
         user_schedule_context=user_schedule_context,
         recent_surf=recent_surf,
+        grouped_memories=grouped_memories,
     )
     msgs: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
 

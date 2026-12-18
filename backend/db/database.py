@@ -41,9 +41,24 @@ ON life_logs(character_id, log_date, id ASC);
 CREATE TABLE IF NOT EXISTS memories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     character_id TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'unknown',
     mem_type TEXT NOT NULL,
     content TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    event_at TEXT NOT NULL DEFAULT '',
+    valid_from TEXT NOT NULL DEFAULT '',
+    valid_to TEXT NOT NULL DEFAULT '',
+    observed_at TEXT NOT NULL DEFAULT '',
+    source_type TEXT NOT NULL DEFAULT 'legacy',
+    source_ref TEXT NOT NULL DEFAULT '',
+    attribution TEXT NOT NULL DEFAULT 'unknown',
+    evidence_level TEXT NOT NULL DEFAULT 'inference',
+    confidence REAL NOT NULL DEFAULT 0.6,
+    importance REAL NOT NULL DEFAULT 0.5,
+    status TEXT NOT NULL DEFAULT 'active',
+    supersedes_id INTEGER,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_memories_char_created
@@ -63,6 +78,10 @@ CREATE TABLE IF NOT EXISTS surf_items (
     title TEXT NOT NULL,
     url TEXT NOT NULL,
     author TEXT NOT NULL DEFAULT '',
+    author_uid TEXT NOT NULL DEFAULT '',
+    source_account_role TEXT NOT NULL DEFAULT '',
+    evidence_level TEXT NOT NULL DEFAULT '',
+    published_at TEXT NOT NULL DEFAULT '',
     summary TEXT NOT NULL,
     shared INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -101,13 +120,56 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         async with aiosqlite.connect(self.db_path) as db:
             await db.executescript(SCHEMA_SQL)
-            # 平滑迁移已有数据库：若缺少 emotion / link_card 列则补上
+            # 平滑迁移已有数据库：messages 表
             cur = await db.execute("PRAGMA table_info(messages)")
             cols = {row[1] for row in await cur.fetchall()}
             if "emotion" not in cols:
                 await db.execute("ALTER TABLE messages ADD COLUMN emotion TEXT NOT NULL DEFAULT ''")
             if "link_card" not in cols:
                 await db.execute("ALTER TABLE messages ADD COLUMN link_card TEXT NOT NULL DEFAULT ''")
+
+            # 平滑迁移已有数据库：memories 表（M0 结构化记忆字段）
+            cur = await db.execute("PRAGMA table_info(memories)")
+            mem_cols = {row[1] for row in await cur.fetchall()}
+            mem_migrations = [
+                ("scope", "TEXT NOT NULL DEFAULT 'unknown'"),
+                ("event_at", "TEXT NOT NULL DEFAULT ''"),
+                ("valid_from", "TEXT NOT NULL DEFAULT ''"),
+                ("valid_to", "TEXT NOT NULL DEFAULT ''"),
+                ("observed_at", "TEXT NOT NULL DEFAULT ''"),
+                ("source_type", "TEXT NOT NULL DEFAULT 'legacy'"),
+                ("source_ref", "TEXT NOT NULL DEFAULT ''"),
+                ("attribution", "TEXT NOT NULL DEFAULT 'unknown'"),
+                ("evidence_level", "TEXT NOT NULL DEFAULT 'inference'"),
+                ("confidence", "REAL NOT NULL DEFAULT 0.6"),
+                ("importance", "REAL NOT NULL DEFAULT 0.5"),
+                ("status", "TEXT NOT NULL DEFAULT 'active'"),
+                ("supersedes_id", "INTEGER"),
+                ("metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+            ]
+            for col_name, col_def in mem_migrations:
+                if col_name not in mem_cols:
+                    await db.execute(f"ALTER TABLE memories ADD COLUMN {col_name} {col_def}")
+            await db.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_memories_char_scope_status
+                ON memories(character_id, scope, status, id DESC)
+                """
+            )
+
+            # 平滑迁移已有数据库：surf_items 表（M1 来源元数据字段）
+            cur = await db.execute("PRAGMA table_info(surf_items)")
+            surf_cols = {row[1] for row in await cur.fetchall()}
+            surf_migrations = [
+                ("author_uid", "TEXT NOT NULL DEFAULT ''"),
+                ("source_account_role", "TEXT NOT NULL DEFAULT ''"),
+                ("evidence_level", "TEXT NOT NULL DEFAULT ''"),
+                ("published_at", "TEXT NOT NULL DEFAULT ''"),
+            ]
+            for col_name, col_def in surf_migrations:
+                if col_name not in surf_cols:
+                    await db.execute(f"ALTER TABLE surf_items ADD COLUMN {col_name} {col_def}")
             try:
                 await db.executescript(FTS_TRIGRAM_SQL)
                 self.fts_enabled = True

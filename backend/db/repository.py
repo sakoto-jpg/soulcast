@@ -40,6 +40,7 @@ def _row_to_message(row: aiosqlite.Row) -> MessageOut:
 
 
 def _row_to_surf_item(row: aiosqlite.Row) -> SurfItemOut:
+    keys = row.keys()
     return SurfItemOut(
         id=row["id"],
         character_id=row["character_id"],
@@ -48,9 +49,48 @@ def _row_to_surf_item(row: aiosqlite.Row) -> SurfItemOut:
         title=row["title"],
         url=row["url"],
         author=row["author"],
+        author_uid=row["author_uid"] if "author_uid" in keys and row["author_uid"] else "",
+        source_account_role=(
+            row["source_account_role"] if "source_account_role" in keys and row["source_account_role"] else ""
+        ),
+        evidence_level=row["evidence_level"] if "evidence_level" in keys and row["evidence_level"] else "",
+        published_at=row["published_at"] if "published_at" in keys and row["published_at"] else "",
         summary=row["summary"],
         shared=bool(row["shared"]),
         created_at=row["created_at"],
+    )
+
+
+def _row_to_memory(row: aiosqlite.Row) -> MemoryOut:
+    keys = row.keys()
+    raw_meta = row["metadata_json"] if "metadata_json" in keys and row["metadata_json"] else "{}"
+    try:
+        meta = json.loads(raw_meta)
+        if not isinstance(meta, dict):
+            meta = {}
+    except Exception:
+        meta = {}
+    return MemoryOut(
+        id=row["id"],
+        character_id=row["character_id"],
+        scope=row["scope"] if "scope" in keys and row["scope"] else "unknown",
+        mem_type=row["mem_type"],
+        content=row["content"],
+        event_at=row["event_at"] if "event_at" in keys and row["event_at"] else "",
+        valid_from=row["valid_from"] if "valid_from" in keys and row["valid_from"] else "",
+        valid_to=row["valid_to"] if "valid_to" in keys and row["valid_to"] else "",
+        observed_at=row["observed_at"] if "observed_at" in keys and row["observed_at"] else "",
+        source_type=row["source_type"] if "source_type" in keys and row["source_type"] else "legacy",
+        source_ref=row["source_ref"] if "source_ref" in keys and row["source_ref"] else "",
+        attribution=row["attribution"] if "attribution" in keys and row["attribution"] else "unknown",
+        evidence_level=row["evidence_level"] if "evidence_level" in keys and row["evidence_level"] else "inference",
+        confidence=float(row["confidence"]) if "confidence" in keys and row["confidence"] is not None else 0.6,
+        importance=float(row["importance"]) if "importance" in keys and row["importance"] is not None else 0.5,
+        status=row["status"] if "status" in keys and row["status"] else "active",
+        supersedes_id=row["supersedes_id"] if "supersedes_id" in keys else None,
+        metadata=meta,
+        created_at=row["created_at"],
+        updated_at=row["updated_at"] if "updated_at" in keys and row["updated_at"] else "",
     )
 
 
@@ -249,68 +289,179 @@ class Repository:
         mem_type: str,
         content: str,
         created_at: str,
+        *,
+        scope: str = "unknown",
+        event_at: str = "",
+        valid_from: str = "",
+        valid_to: str = "",
+        observed_at: str = "",
+        source_type: str = "legacy",
+        source_ref: str = "",
+        attribution: str = "unknown",
+        evidence_level: str = "inference",
+        confidence: float = 0.6,
+        importance: float = 0.5,
+        status: str = "active",
+        supersedes_id: int | None = None,
+        metadata: dict | None = None,
+        updated_at: str = "",
     ) -> MemoryOut:
+        meta_json = json.dumps(metadata or {}, ensure_ascii=False)
+        upd = updated_at or created_at
         async with self.db.connect() as conn:
             conn.row_factory = aiosqlite.Row
             cursor = await conn.execute(
                 """
-                INSERT INTO memories (character_id, mem_type, content, created_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO memories (
+                    character_id, scope, mem_type, content,
+                    event_at, valid_from, valid_to, observed_at,
+                    source_type, source_ref, attribution, evidence_level,
+                    confidence, importance, status, supersedes_id,
+                    metadata_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (character_id, mem_type, content, created_at),
+                (
+                    character_id,
+                    scope,
+                    mem_type,
+                    content,
+                    event_at,
+                    valid_from,
+                    valid_to,
+                    observed_at or created_at,
+                    source_type,
+                    source_ref,
+                    attribution,
+                    evidence_level,
+                    float(confidence),
+                    float(importance),
+                    status,
+                    supersedes_id,
+                    meta_json,
+                    created_at,
+                    upd,
+                ),
             )
             mem_id = cursor.lastrowid
             await conn.commit()
             cur = await conn.execute("SELECT * FROM memories WHERE id = ?", (mem_id,))
             row = await cur.fetchone()
-            return MemoryOut(
-                id=row["id"],
-                character_id=row["character_id"],
-                mem_type=row["mem_type"],
-                content=row["content"],
-                created_at=row["created_at"],
-            )
+            return _row_to_memory(row)
 
-    async def search_memories(
+    async def find_duplicate_memory(
+        self,
+        character_id: str,
+        scope: str,
+        source_ref: str,
+        content: str,
+    ) -> MemoryOut | None:
+        async with self.db.connect() as conn:
+            conn.row_factory = aiosqlite.Row
+            if source_ref:
+                cur = await conn.execute(
+                    """
+                    SELECT * FROM memories
+                    WHERE character_id = ? AND scope = ? AND source_ref = ? AND content = ? AND status = 'active'
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (character_id, scope, source_ref, content),
+                )
+                row = await cur.fetchone()
+                if row:
+                    return _row_to_memory(row)
+            cur = await conn.execute(
+                """
+                SELECT * FROM memories
+                WHERE character_id = ? AND scope = ? AND content = ? AND status = 'active'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (character_id, scope, content),
+            )
+            row = await cur.fetchone()
+            return _row_to_memory(row) if row else None
+
+    async def supersede_memory(
+        self,
+        old_memory_id: int,
+        new_memory: MemoryOut,
+        updated_at: str,
+    ) -> None:
+        async with self.db.connect() as conn:
+            await conn.execute(
+                "UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ?",
+                (updated_at, old_memory_id),
+            )
+            await conn.execute(
+                "UPDATE memories SET supersedes_id = ?, updated_at = ? WHERE id = ?",
+                (old_memory_id, updated_at, new_memory.id),
+            )
+            await conn.commit()
+
+    async def recall_memories(
         self,
         character_id: str,
         query: str,
-        limit: int = 5,
+        scopes: list[str] | None = None,
+        statuses: tuple[str, ...] = ("active",),
+        limit: int = 8,
     ) -> list[MemoryOut]:
-        cleaned = re.sub(r"[^\w\u4e00-\u9fff]+", " ", query).strip()
+        cleaned = re.sub(r"[^\w\u4e00-\u9fff]+", " ", query or "").strip()
         tokens = [t for t in cleaned.split() if len(t) >= 2]
+        # 额外切出中文 2~4 字核心词，提高口语长句下的召回率
+        if len(tokens) == 1 and len(tokens[0]) > 6:
+            s = tokens[0]
+            tokens = [s[i : i + 3] for i in range(0, min(len(s) - 2, 12), 2)]
+
+        scope_sql = ""
+        scope_params: list = []
+        if scopes:
+            placeholders = ",".join(["?"] * len(scopes))
+            scope_sql = f" AND m.scope IN ({placeholders})"
+            scope_params = list(scopes)
+
+        status_placeholders = ",".join(["?"] * len(statuses))
+        status_sql = f" AND m.status IN ({status_placeholders})"
+        status_params = list(statuses)
+
         async with self.db.connect() as conn:
             conn.row_factory = aiosqlite.Row
             rows: list[aiosqlite.Row] = []
 
             if tokens and self.db.fts_enabled:
-                # 取长度 >= 3 的片段给 trigram FTS5
-                fts_terms = [f'"{t}"' for t in tokens if len(t) >= 3][:4]
+                fts_terms = [f'"{t}"' for t in tokens if len(t) >= 3][:5]
                 if fts_terms:
                     match_expr = " OR ".join(fts_terms)
                     try:
                         cur = await conn.execute(
-                            """
+                            f"""
                             SELECT m.* FROM memories m
                             JOIN memories_fts f ON m.id = f.rowid
-                            WHERE m.character_id = ? AND memories_fts MATCH ?
-                            ORDER BY bm25(memories_fts)
+                            WHERE m.character_id = ? {status_sql} {scope_sql} AND memories_fts MATCH ?
+                            ORDER BY bm25(memories_fts), m.importance DESC, m.id DESC
                             LIMIT ?
                             """,
-                            (character_id, match_expr, limit),
+                            [character_id] + status_params + scope_params + [match_expr, limit * 2],
                         )
                         rows = await cur.fetchall()
                     except aiosqlite.OperationalError:
                         rows = []
 
             if not rows and tokens:
-                like_clauses = " OR ".join(["content LIKE ?"] * min(len(tokens), 4))
-                params: list = [character_id] + [f"%{t}%" for t in tokens[:4]] + [limit]
+                like_clauses = " OR ".join(["m.content LIKE ?"] * min(len(tokens), 5))
+                params: list = (
+                    [character_id]
+                    + status_params
+                    + scope_params
+                    + [f"%{t}%" for t in tokens[:5]]
+                    + [limit * 2]
+                )
                 cur = await conn.execute(
                     f"""
-                    SELECT * FROM memories
-                    WHERE character_id = ? AND ({like_clauses})
-                    ORDER BY id DESC LIMIT ?
+                    SELECT m.* FROM memories m
+                    WHERE m.character_id = ? {status_sql} {scope_sql} AND ({like_clauses})
+                    ORDER BY m.importance DESC, m.confidence DESC, m.id DESC
+                    LIMIT ?
                     """,
                     params,
                 )
@@ -318,44 +469,51 @@ class Repository:
 
             if not rows:
                 cur = await conn.execute(
-                    """
-                    SELECT * FROM memories
-                    WHERE character_id = ?
-                    ORDER BY id DESC LIMIT ?
+                    f"""
+                    SELECT m.* FROM memories m
+                    WHERE m.character_id = ? {status_sql} {scope_sql}
+                    ORDER BY m.importance DESC, m.id DESC
+                    LIMIT ?
                     """,
-                    (character_id, min(limit, 3)),
+                    [character_id] + status_params + scope_params + [min(limit, 3)],
                 )
                 rows = await cur.fetchall()
 
-            return [
-                MemoryOut(
-                    id=r["id"],
-                    character_id=r["character_id"],
-                    mem_type=r["mem_type"],
-                    content=r["content"],
-                    created_at=r["created_at"],
-                )
-                for r in rows
-            ]
+            return [_row_to_memory(r) for r in rows[:limit]]
 
-    async def list_memories(self, character_id: str, limit: int = 20) -> list[MemoryOut]:
+    async def search_memories(
+        self,
+        character_id: str,
+        query: str,
+        limit: int = 5,
+    ) -> list[MemoryOut]:
+        return await self.recall_memories(character_id, query, limit=limit)
+
+    async def list_memories(
+        self,
+        character_id: str,
+        limit: int = 20,
+        scope: str | None = None,
+        status: str | None = "active",
+    ) -> list[MemoryOut]:
+        clauses = ["character_id = ?"]
+        params: list = [character_id]
+        if scope:
+            clauses.append("scope = ?")
+            params.append(scope)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        params.append(limit)
+        where_sql = " AND ".join(clauses)
         async with self.db.connect() as conn:
             conn.row_factory = aiosqlite.Row
             cur = await conn.execute(
-                "SELECT * FROM memories WHERE character_id = ? ORDER BY id DESC LIMIT ?",
-                (character_id, limit),
+                f"SELECT * FROM memories WHERE {where_sql} ORDER BY id DESC LIMIT ?",
+                params,
             )
             rows = await cur.fetchall()
-            return [
-                MemoryOut(
-                    id=r["id"],
-                    character_id=r["character_id"],
-                    mem_type=r["mem_type"],
-                    content=r["content"],
-                    created_at=r["created_at"],
-                )
-                for r in rows
-            ]
+            return [_row_to_memory(r) for r in rows]
 
     # ===== App State (KV) =====
 
@@ -399,16 +557,37 @@ class Repository:
         summary: str,
         created_at: str,
         shared: bool = False,
+        author_uid: str = "",
+        source_account_role: str = "",
+        evidence_level: str = "",
+        published_at: str = "",
     ) -> SurfItemOut:
         async with self.db.connect() as conn:
             conn.row_factory = aiosqlite.Row
             await conn.execute(
                 """
-                INSERT OR IGNORE INTO surf_items
-                    (character_id, source_type, item_key, title, url, author, summary, shared, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT OR IGNORE INTO surf_items (
+                    character_id, source_type, item_key, title, url,
+                    author, author_uid, source_account_role, evidence_level, published_at,
+                    summary, shared, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (character_id, source_type, item_key, title, url, author, summary, 1 if shared else 0, created_at),
+                (
+                    character_id,
+                    source_type,
+                    item_key,
+                    title,
+                    url,
+                    author,
+                    author_uid,
+                    source_account_role,
+                    evidence_level,
+                    published_at,
+                    summary,
+                    1 if shared else 0,
+                    created_at,
+                ),
             )
             await conn.commit()
             cur = await conn.execute(

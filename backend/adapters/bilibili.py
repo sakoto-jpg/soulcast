@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import logging
 import re
@@ -72,6 +73,17 @@ class BiliCandidate:
     desc: str = ""
     pubdate: int = 0
     tag: str = "B站"
+    author_uid: str = ""
+    source_account_role: str = ""  # character_self | replay_account | third_party
+
+    @property
+    def published_at(self) -> str:
+        if not self.pubdate:
+            return ""
+        try:
+            return datetime.fromtimestamp(self.pubdate, tz=timezone.utc).isoformat()
+        except Exception:
+            return ""
 
 
 class BilibiliAdapter:
@@ -189,6 +201,7 @@ class BilibiliAdapter:
                         title=title,
                         url=f"https://www.bilibili.com/video/{bvid}",
                         author=str(v.get("author") or ""),
+                        author_uid=str(v.get("mid") or uid),
                         desc=str(v.get("description") or ""),
                         pubdate=int(v.get("created") or 0),
                         tag="B站回放" if is_replay else "B站投稿",
@@ -240,6 +253,7 @@ class BilibiliAdapter:
                             title=str(arc.get("title") or "").strip(),
                             url=f"https://www.bilibili.com/video/{bvid}",
                             author="",
+                            author_uid=str(uid),
                             pubdate=int(arc.get("pubdate") or 0),
                             tag="直播回放",
                         )
@@ -297,6 +311,7 @@ class BilibiliAdapter:
                         title=title,
                         url=f"https://t.bilibili.com/{dyn_id}",
                         author=author_name,
+                        author_uid=str((modules.get("module_author") or {}).get("mid") or uid),
                         desc=text[:500],
                         pubdate=pub_ts,
                         tag="B站动态",
@@ -344,6 +359,7 @@ class BilibiliAdapter:
                         title=title,
                         url=f"https://www.bilibili.com/video/{bvid}",
                         author=str(v.get("author") or ""),
+                        author_uid=str(v.get("mid") or ""),
                         desc=str(v.get("description") or ""),
                         pubdate=int(v.get("pubdate") or 0),
                         tag="B站切片",
@@ -355,15 +371,18 @@ class BilibiliAdapter:
             return []
 
     async def extract_video_context(self, bvid: str) -> dict[str, Any]:
-        """三级轻量化内容提炼漏斗：L1 官方AI总结 → L2 官方字幕抽样 → L3 标题简介+热门评论。"""
+        """三级轻量化内容提炼漏斗：L1 官方AI总结 → L2 官方字幕抽样 → L3 标题简介+独立热门评论。"""
         info: dict[str, Any] = {
             "bvid": bvid,
             "title": "",
             "author": "",
+            "author_uid": "",
             "tname": "",
             "desc": "",
             "level": "L3",
+            "evidence_level": "metadata",
             "content": "",
+            "comments": [],
         }
         try:
             view_resp = await self._get_json(
@@ -381,6 +400,7 @@ class BilibiliAdapter:
             up_mid = owner.get("mid")
             info["title"] = str(vdata.get("title") or "").strip()
             info["author"] = str(owner.get("name") or "").strip()
+            info["author_uid"] = str(up_mid or "")
             info["tname"] = str(vdata.get("tname") or "").strip()
             info["desc"] = str(vdata.get("desc") or "").strip()
 
@@ -389,6 +409,7 @@ class BilibiliAdapter:
                 l1 = await self._fetch_ai_conclusion(bvid, cid, up_mid)
                 if l1:
                     info["level"] = "L1"
+                    info["evidence_level"] = "official_summary"
                     info["content"] = l1
                     return info
 
@@ -397,20 +418,21 @@ class BilibiliAdapter:
                 l2 = await self._fetch_subtitle_text(bvid, cid)
                 if l2:
                     info["level"] = "L2"
+                    info["evidence_level"] = "subtitle"
                     info["content"] = sample_long_text(l2, max_chars=2000)
                     return info
 
-            # L3: 标题 + 简介 + 热门前 5 条评论
+            # L3: 标题 + 简介 + 独立热门前 5 条评论（明确分离评论，避免混为本人原话）
             comments = await self._fetch_top_comments(aid, bvid) if aid else []
             parts = [f"标题：{info['title']}"]
             if info["tname"]:
                 parts.append(f"分区：{info['tname']}")
             if info["desc"]:
                 parts.append(f"简介：{info['desc'][:300]}")
-            if comments:
-                parts.append("热门评论：\n" + "\n".join(f"- {c}" for c in comments))
             info["level"] = "L3"
+            info["evidence_level"] = "metadata"
             info["content"] = "\n".join(parts)
+            info["comments"] = comments
             return info
         except Exception as exc:
             logger.warning("extract_video_context failed for %s: %s", bvid, exc)
