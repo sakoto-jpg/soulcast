@@ -1,9 +1,17 @@
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import logging
 from backend.db.repository import Repository
 from backend.schemas.models import MemoryCandidate, MemoryOut
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class IngestReport:
+    saved: list[MemoryOut] = field(default_factory=list)
+    skipped: int = 0
+    failed: int = 0
 
 _EVIDENCE_WEIGHT: dict[str, float] = {
     "direct_statement": 1.0,
@@ -144,18 +152,19 @@ class MemoryManager:
             metadata=meta,
         )
 
-    async def ingest_candidates(
+    async def ingest_candidates_with_report(
         self,
         character_id: str,
         candidates: list[MemoryCandidate],
         now_iso: str | None = None,
-    ) -> list[MemoryOut]:
-        """批量审核、去重并正式写入记忆。"""
+    ) -> IngestReport:
+        """批量审核、去重并正式写入记忆，明确区分成功、跳过与写入失败数量。"""
         ts = now_iso or datetime.now(timezone.utc).isoformat()
-        saved: list[MemoryOut] = []
+        report = IngestReport()
         for raw in candidates:
             reviewed = self.review_candidate(raw)
             if reviewed is None:
+                report.skipped += 1
                 continue
             try:
                 dup = await self.repo.find_duplicate_memory(
@@ -165,6 +174,7 @@ class MemoryManager:
                     content=reviewed.content,
                 )
                 if dup is not None:
+                    report.skipped += 1
                     continue
                 mem = await self.repo.add_memory(
                     character_id=character_id,
@@ -186,10 +196,21 @@ class MemoryManager:
                     metadata=reviewed.metadata,
                     updated_at=ts,
                 )
-                saved.append(mem)
+                report.saved.append(mem)
             except Exception as exc:
+                report.failed += 1
                 logger.warning("Failed to ingest memory candidate for %s: %s", character_id, exc)
-        return saved
+        return report
+
+    async def ingest_candidates(
+        self,
+        character_id: str,
+        candidates: list[MemoryCandidate],
+        now_iso: str | None = None,
+    ) -> list[MemoryOut]:
+        """兼容接口：返回成功写入的记忆列表。"""
+        report = await self.ingest_candidates_with_report(character_id, candidates, now_iso=now_iso)
+        return report.saved
 
     async def supersede(
         self,

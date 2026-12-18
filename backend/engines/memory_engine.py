@@ -83,7 +83,7 @@ class MemoryEngine:
                     for mid in (raw_ids if isinstance(raw_ids, list) else [])
                     if str(mid).isdigit() and int(mid) in valid_msg_ids
                 ]
-                primary_ref = f"msg:{msg_ids[0]}" if msg_ids else f"msg:{last_msg_id}"
+                primary_ref = f"msg:{msg_ids[0]}" if msg_ids else f"chat_batch:{target_date}"
                 raw_scope = str(item.get("scope") or "unknown").strip().lower()
                 safe_scope = raw_scope if raw_scope in ("self", "user", "shared") else "unknown"
                 built = MemoryManager.build_candidate_safe(
@@ -102,7 +102,7 @@ class MemoryEngine:
                     importance=0.65,
                     metadata={
                         "chat_date": target_date,
-                        "source_msg_ids": msg_ids or [last_msg_id],
+                        "source_msg_ids": msg_ids,
                     },
                 )
                 if built is not None:
@@ -117,12 +117,12 @@ class MemoryEngine:
                         event_at="",
                         observed_at=now.isoformat(),
                         source_type="chat",
-                        source_ref=f"msg:{last_msg_id}",
+                        source_ref=f"chat_batch:{target_date}",
                         attribution="unknown",
                         evidence_level="inference",
                         confidence=0.6,
                         importance=0.5,
-                        metadata={"chat_date": target_date, "source_msg_ids": [last_msg_id]},
+                        metadata={"chat_date": target_date, "source_msg_ids": []},
                     )
                     if built_fb is not None:
                         candidates.append(built_fb)

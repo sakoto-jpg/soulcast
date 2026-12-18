@@ -405,62 +405,77 @@ class Repository:
         importance: float = 0.5,
         metadata: dict | None = None,
     ) -> MemoryOut:
-        """在单个数据库事务内校验旧记忆归属与状态、创建新记忆并标记旧记忆为 superseded。"""
+        """在显式 BEGIN IMMEDIATE 写事务内校验归属与状态、创建新记忆并条件更新旧记忆，防止并发双写。"""
         meta_json = json.dumps(metadata or {}, ensure_ascii=False)
-        async with self.db.connect() as conn:
+        async with aiosqlite.connect(self.db.db_path, isolation_level=None) as conn:
             conn.row_factory = aiosqlite.Row
-            cur = await conn.execute(
-                "SELECT id, character_id, status FROM memories WHERE id = ? AND character_id = ?",
-                (old_memory_id, character_id),
-            )
-            old_row = await cur.fetchone()
-            if old_row is None:
-                raise ValueError(
-                    f"Target memory {old_memory_id} not found for character '{character_id}'"
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = await conn.execute(
+                    "SELECT id, character_id, status FROM memories WHERE id = ? AND character_id = ?",
+                    (old_memory_id, character_id),
                 )
-            if old_row["status"] != "active":
-                raise ValueError(
-                    f"Target memory {old_memory_id} is not active (status={old_row['status']})"
-                )
+                old_row = await cur.fetchone()
+                if old_row is None:
+                    raise ValueError(
+                        f"Target memory {old_memory_id} not found for character '{character_id}'"
+                    )
+                if old_row["status"] != "active":
+                    raise ValueError(
+                        f"Target memory {old_memory_id} is not active (status={old_row['status']})"
+                    )
 
-            cursor = await conn.execute(
-                """
-                INSERT INTO memories (
-                    character_id, scope, mem_type, content,
-                    event_at, valid_from, valid_to, observed_at,
-                    source_type, source_ref, attribution, evidence_level,
-                    confidence, importance, status, supersedes_id,
-                    metadata_json, created_at, updated_at
+                upd_cur = await conn.execute(
+                    """
+                    UPDATE memories
+                    SET status = 'superseded', updated_at = ?
+                    WHERE id = ? AND character_id = ? AND status = 'active'
+                    """,
+                    (created_at, old_memory_id, character_id),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
-                """,
-                (
-                    character_id,
-                    scope,
-                    mem_type,
-                    content,
-                    event_at,
-                    valid_from,
-                    valid_to,
-                    observed_at or created_at,
-                    source_type,
-                    source_ref,
-                    attribution,
-                    evidence_level,
-                    float(confidence),
-                    float(importance),
-                    old_memory_id,
-                    meta_json,
-                    created_at,
-                    created_at,
-                ),
-            )
-            new_id = cursor.lastrowid
-            await conn.execute(
-                "UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ? AND character_id = ?",
-                (created_at, old_memory_id, character_id),
-            )
-            await conn.commit()
+                if upd_cur.rowcount != 1:
+                    raise ValueError(
+                        f"Concurrent supersede conflict on memory {old_memory_id}"
+                    )
+
+                cursor = await conn.execute(
+                    """
+                    INSERT INTO memories (
+                        character_id, scope, mem_type, content,
+                        event_at, valid_from, valid_to, observed_at,
+                        source_type, source_ref, attribution, evidence_level,
+                        confidence, importance, status, supersedes_id,
+                        metadata_json, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+                    """,
+                    (
+                        character_id,
+                        scope,
+                        mem_type,
+                        content,
+                        event_at,
+                        valid_from,
+                        valid_to,
+                        observed_at or created_at,
+                        source_type,
+                        source_ref,
+                        attribution,
+                        evidence_level,
+                        float(confidence),
+                        float(importance),
+                        old_memory_id,
+                        meta_json,
+                        created_at,
+                        created_at,
+                    ),
+                )
+                new_id = cursor.lastrowid
+                await conn.execute("COMMIT")
+            except Exception:
+                await conn.execute("ROLLBACK")
+                raise
+
             cur2 = await conn.execute("SELECT * FROM memories WHERE id = ?", (new_id,))
             new_row = await cur2.fetchone()
             return _row_to_memory(new_row)
@@ -729,6 +744,42 @@ class Repository:
                 (memory_status, item_id),
             )
             await conn.commit()
+
+    async def update_surf_item_digest(
+        self,
+        item_id: int,
+        summary: str,
+        memory_status: str,
+        evidence_level: str | None = None,
+    ) -> SurfItemOut | None:
+        async with self.db.connect() as conn:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute(
+                """
+                UPDATE surf_items
+                SET summary = ?, memory_status = ?, evidence_level = COALESCE(?, evidence_level)
+                WHERE id = ?
+                """,
+                (summary, memory_status, evidence_level, item_id),
+            )
+            await conn.commit()
+            cur = await conn.execute("SELECT * FROM surf_items WHERE id = ?", (item_id,))
+            row = await cur.fetchone()
+            return _row_to_surf_item(row) if row else None
+
+    async def list_retryable_surf_items(self, character_id: str, limit: int = 2) -> list[SurfItemOut]:
+        async with self.db.connect() as conn:
+            conn.row_factory = aiosqlite.Row
+            cur = await conn.execute(
+                """
+                SELECT * FROM surf_items
+                WHERE character_id = ? AND memory_status IN ('failed', 'pending')
+                ORDER BY id DESC LIMIT ?
+                """,
+                (character_id, limit),
+            )
+            rows = await cur.fetchall()
+            return [_row_to_surf_item(r) for r in rows]
 
     async def mark_surf_item_shared(self, item_id: int) -> None:
         async with self.db.connect() as conn:

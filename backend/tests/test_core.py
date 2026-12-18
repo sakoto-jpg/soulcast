@@ -15,6 +15,9 @@ from backend.db.repository import Repository
 from backend.engines.life_engine import LifeEngine
 from backend.main import create_app
 
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+CHARACTERS_DIR = PROJECT_ROOT / "characters"
+
 
 class FakeLLM:
     def __init__(self, reply: str = "[pouting]哪有！||[shy]我才刚醒没多久", json_reply: dict | None = None):
@@ -112,7 +115,7 @@ async def test_chat_life_proactive_and_memory_pipeline(tmp_path: Path):
 
     chars_dir = tmp_path / "characters"
     chars_dir.mkdir()
-    src_yaml = Path("/root/soulcast/characters/tiandou.yaml").read_text(encoding="utf-8")
+    src_yaml = (CHARACTERS_DIR / "tiandou.yaml").read_text(encoding="utf-8")
     # 填入 ref_audio_path 与一条 correction 用于测试 TTS 与纠偏注入
     src_yaml = src_yaml.replace('ref_audio_path: ""', 'ref_audio_path: "/tmp/ref.wav"')
     src_yaml = src_yaml.replace("corrections: []", 'corrections:\n  - "不要用波浪号"')
@@ -193,7 +196,7 @@ async def test_chat_life_proactive_and_memory_pipeline(tmp_path: Path):
 def test_fastapi_endpoints_and_spa(tmp_path: Path):
     cfg = Settings(
         data_dir=tmp_path / "data",
-        characters_dir=Path("/root/soulcast/characters"),
+        characters_dir=CHARACTERS_DIR,
         life_engine_enabled=False,
     )
     app = create_app(custom_settings=cfg, enable_scheduler=False)
@@ -234,7 +237,7 @@ async def test_recent_chat_cooldown(tmp_path: Path):
     chars_dir = tmp_path / "characters"
     chars_dir.mkdir()
     (chars_dir / "tiandou.yaml").write_text(
-        Path("/root/soulcast/characters/tiandou.yaml").read_text(encoding="utf-8"),
+        (CHARACTERS_DIR / "tiandou.yaml").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
     loader = CharacterLoader(chars_dir)
@@ -277,7 +280,7 @@ def test_settings_and_character_config_apis(tmp_path: Path):
     chars_dir = tmp_path / "characters"
     chars_dir.mkdir()
     (chars_dir / "tiandou.yaml").write_text(
-        Path("/root/soulcast/characters/tiandou.yaml").read_text(encoding="utf-8"),
+        (CHARACTERS_DIR / "tiandou.yaml").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
 
@@ -399,11 +402,11 @@ async def test_surf_engine_isolation_digest_and_link_card(tmp_path: Path):
     chars_dir = tmp_path / "characters"
     chars_dir.mkdir()
     (chars_dir / "tiandou.yaml").write_text(
-        Path("/root/soulcast/characters/tiandou.yaml").read_text(encoding="utf-8"),
+        (CHARACTERS_DIR / "tiandou.yaml").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
     (chars_dir / "lanyin.yaml").write_text(
-        Path("/root/soulcast/characters/lanyin.yaml").read_text(encoding="utf-8"),
+        (CHARACTERS_DIR / "lanyin.yaml").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
     loader = CharacterLoader(chars_dir)
@@ -556,11 +559,11 @@ async def test_memory_identity_m0_m1_m2_acceptance(tmp_path: Path):
     chars_dir = tmp_path / "characters"
     chars_dir.mkdir()
     (chars_dir / "tiandou.yaml").write_text(
-        Path("/root/soulcast/characters/tiandou.yaml").read_text(encoding="utf-8"),
+        (CHARACTERS_DIR / "tiandou.yaml").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
     (chars_dir / "lanyin.yaml").write_text(
-        Path("/root/soulcast/characters/lanyin.yaml").read_text(encoding="utf-8"),
+        (CHARACTERS_DIR / "lanyin.yaml").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
     loader = CharacterLoader(chars_dir)
@@ -834,11 +837,11 @@ async def test_m2_1_hardening_regressions(tmp_path: Path):
     chars_dir = tmp_path / "characters"
     chars_dir.mkdir()
     (chars_dir / "tiandou.yaml").write_text(
-        Path("/root/soulcast/characters/tiandou.yaml").read_text(encoding="utf-8"),
+        (CHARACTERS_DIR / "tiandou.yaml").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
     (chars_dir / "lanyin.yaml").write_text(
-        Path("/root/soulcast/characters/lanyin.yaml").read_text(encoding="utf-8"),
+        (CHARACTERS_DIR / "lanyin.yaml").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
     loader = CharacterLoader(chars_dir)
@@ -935,6 +938,32 @@ async def test_m2_1_hardening_regressions(tmp_path: Path):
     assert failed_items[0].memory_status == "failed"
     assert len(await repo.list_memories("tiandou", status=None)) == before_fail_count
 
+    # [M2.1 收尾-1] 首次 LLM 失败的 BV1FAIL 在下一次 tick 时应自动恢复重试为 completed 并写入记忆
+    class RecoverLLM:
+        async def chat_json(self, *args, **kwargs):
+            return {
+                "summary": "恢复后成功总结了昨晚直播聊火锅",
+                "memory_candidates": [
+                    {
+                        "scope": "self",
+                        "mem_type": "episode",
+                        "content": "恢复重试：昨晚直播聊到超想吃重庆火锅",
+                        "attribution": "character_self",
+                    }
+                ],
+            }
+
+    se_recover = SurfEngine(
+        repo=repo, loader=loader, llm=RecoverLLM(), bilibili=FakeBiliOne("BV1FAIL"),
+        proactive=proactive, broadcast=noop_broadcast, memory_manager=mm,
+    )
+    await se_recover.tick("tiandou", allow_proactive=False)
+    refreshed_after_retry = {s.item_key: s for s in await repo.list_surf_items("tiandou", limit=10)}
+    assert refreshed_after_retry["BV1FAIL"].memory_status == "completed"
+    assert "火锅" in refreshed_after_retry["BV1FAIL"].summary
+    self_mems_after = await repo.list_memories("tiandou", scope="self", status="active")
+    assert any("重庆火锅" in m.content for m in self_mems_after)
+
     # [回归 5 / P1-05] LLM 返回非法枚举值时单条归一化/容错，不中断冲浪任务
     class BadEnumLLM:
         async def chat_json(self, *args, **kwargs):
@@ -969,6 +998,68 @@ async def test_m2_1_hardening_regressions(tmp_path: Path):
     assert by_key["BV1BADENUM"].memory_status == "completed"
     self_mems = await repo.list_memories("tiandou", scope="self", status="active")
     assert any("练新歌" in m.content for m in self_mems)
+
+    # [M2.1 收尾-2] 数据库写入记忆失败时，memory_status 必须保持 failed，绝不能误标 completed
+    class BrokenWriteRepo(Repository):
+        async def add_memory(self, *args, **kwargs):
+            raise RuntimeError("disk full")
+
+    class FreshCandLLM:
+        async def chat_json(self, *args, **kwargs):
+            return {
+                "summary": "聊到想去北海道看雪",
+                "want_to_share": False,
+                "share_message": "",
+                "memory_candidates": [
+                    {
+                        "scope": "self",
+                        "mem_type": "episode",
+                        "content": "直播中说冬天想去北海道看雪",
+                        "attribution": "character_self",
+                    }
+                ],
+            }
+
+    broken_mm = MemoryManager(BrokenWriteRepo(db))
+    se_db_fail = SurfEngine(
+        repo=repo, loader=loader, llm=FreshCandLLM(), bilibili=FakeBiliOne("BV1DBFAIL"),
+        proactive=proactive, broadcast=noop_broadcast, memory_manager=broken_mm,
+    )
+    db_fail_items = await se_db_fail.tick("tiandou", allow_proactive=False)
+    assert len(db_fail_items) == 1
+    assert db_fail_items[0].memory_status == "failed"
+
+    # [M2.1 收尾-3] 对同一旧记忆并发发起两次 supersede，仅允许 1 次成功，不产生双 active
+    target_old = (await repo.list_memories("lanyin", scope="self", status="active"))[0]
+    cand_a = MemoryCandidate(
+        scope="self",
+        mem_type="fact",
+        content="并发修正A：改用 Ableton Live 编曲",
+        source_type="chat",
+        attribution="character_self",
+        evidence_level="direct_statement",
+    )
+    cand_b = MemoryCandidate(
+        scope="self",
+        mem_type="fact",
+        content="并发修正B：改用 Cubase 编曲",
+        source_type="chat",
+        attribution="character_self",
+        evidence_level="direct_statement",
+    )
+    results = await asyncio.gather(
+        mm.supersede("lanyin", target_old.id, cand_a),
+        mm.supersede("lanyin", target_old.id, cand_b),
+        return_exceptions=True,
+    )
+    successes = [r for r in results if not isinstance(r, Exception)]
+    errors = [r for r in results if isinstance(r, ValueError)]
+    assert len(successes) == 1
+    assert len(errors) == 1
+    active_lanyin_self = await repo.list_memories("lanyin", scope="self", status="active")
+    assert len(active_lanyin_self) == 1
+    assert active_lanyin_self[0].supersedes_id == target_old.id
+
 
 
 
