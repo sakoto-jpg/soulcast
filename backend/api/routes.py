@@ -4,19 +4,21 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ValidationError
 import yaml
+from backend.adapters.bilibili import BilibiliAdapter
 from backend.core.prompt_builder import get_now
 from backend.core.runtime_config import (
     GlobalSettingsOut,
     GlobalSettingsUpdate,
     save_global_settings,
 )
-from backend.schemas.character import CharacterMeta, TTSConfig
+from backend.schemas.character import CharacterMeta, SurfingInterests, TTSConfig
 from backend.schemas.models import (
     CharacterStatusOut,
     CharacterSummaryOut,
     LifeLogOut,
     MemoryOut,
     MessageOut,
+    SurfItemOut,
 )
 
 router = APIRouter(prefix="/api")
@@ -37,10 +39,21 @@ class ToggleTTSIn(BaseModel):
     enabled: bool
 
 
+class TriggerSurfIn(BaseModel):
+    character_id: str | None = None
+    allow_proactive: bool = True
+    force_share: bool = False
+
+
+class BilibiliTestIn(BaseModel):
+    cookie: str | None = None
+
+
 class CharacterConfigUpdateIn(BaseModel):
     raw_yaml: str | None = None
     meta: CharacterMeta | None = None
     tts: TTSConfig | None = None
+    surfing_interests: SurfingInterests | None = None
     corrections: list[str] | None = None
     daily_routine: str | None = None
     relationship: str | None = None
@@ -179,12 +192,45 @@ async def toggle_tts(request: Request, body: ToggleTTSIn) -> dict[str, bool]:
     return {"enabled": body.enabled}
 
 
+@router.get("/surf-items", response_model=list[SurfItemOut])
+async def list_surf_items(
+    request: Request,
+    character_id: str | None = None,
+    limit: int = Query(default=20, ge=1, le=50),
+) -> list[SurfItemOut]:
+    cid = character_id or request.app.state.settings.default_character_id
+    return await request.app.state.repo.list_surf_items(cid, limit=limit)
+
+
+@router.post("/surf-items/trigger", response_model=list[SurfItemOut])
+async def trigger_surf(request: Request, body: TriggerSurfIn) -> list[SurfItemOut]:
+    cid = body.character_id or request.app.state.settings.default_character_id
+    try:
+        return await request.app.state.surf_engine.tick(
+            cid,
+            allow_proactive=body.allow_proactive,
+            force_share=body.force_share,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/settings/bilibili-test")
+async def test_bilibili_cookie(request: Request, body: BilibiliTestIn) -> dict[str, Any]:
+    if body.cookie and body.cookie.strip():
+        temp = BilibiliAdapter(cookie=body.cookie)
+        return await temp.test_connection()
+    return await request.app.state.bilibili.test_connection()
+
+
 @router.get("/settings/global", response_model=GlobalSettingsOut)
 async def get_global_settings(request: Request) -> GlobalSettingsOut:
     g = request.app.state.global_settings
     ls = request.app.state.life_scheduler
-    next_runs = ls.get_next_runs() if ls is not None else {}
-    return GlobalSettingsOut.from_settings(g, next_life_runs=next_runs)
+    ss = request.app.state.surf_scheduler
+    next_life = ls.get_next_runs() if ls is not None else {}
+    next_surf = ss.get_next_runs() if ss is not None else {}
+    return GlobalSettingsOut.from_settings(g, next_life_runs=next_life, next_surf_runs=next_surf)
 
 
 @router.put("/settings/global", response_model=GlobalSettingsOut)
@@ -199,8 +245,10 @@ async def update_global_settings(request: Request, body: GlobalSettingsUpdate) -
         {"type": "tts_toggled", "data": {"enabled": saved.tts_enabled}}
     )
     ls = request.app.state.life_scheduler
-    next_runs = ls.get_next_runs() if ls is not None else {}
-    return GlobalSettingsOut.from_settings(saved, next_life_runs=next_runs)
+    ss = request.app.state.surf_scheduler
+    next_life = ls.get_next_runs() if ls is not None else {}
+    next_surf = ss.get_next_runs() if ss is not None else {}
+    return GlobalSettingsOut.from_settings(saved, next_life_runs=next_life, next_surf_runs=next_surf)
 
 
 @router.get("/characters/{character_id}/config")
@@ -230,6 +278,8 @@ async def update_character_config(
                 current.meta = body.meta
             if body.tts is not None:
                 current.tts = body.tts
+            if body.surfing_interests is not None:
+                current.surfing_interests = body.surfing_interests
             if body.corrections is not None:
                 current.corrections = [c.strip() for c in body.corrections if c.strip()]
             if body.daily_routine is not None:

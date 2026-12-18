@@ -65,6 +65,30 @@ const emit = defineEmits<{
         >
           {{ message.content }}
         </div>
+        <!-- 仿微信轻量标题卡片（B站冲浪分享） -->
+        <a
+          v-if="message.link_card"
+          :href="message.link_card.url"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="mt-1.5 block w-full max-w-[300px] rounded-xl bg-white border border-neutral-200/90 hover:border-pink-300 hover:bg-pink-50/20 transition px-3 py-2.5 shadow-xs group"
+        >
+          <div class="flex items-center gap-1.5 mb-1">
+            <span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-pink-50 text-pink-600 border border-pink-200/70">
+              {{ message.link_card.tag || 'B站' }}
+            </span>
+            <span v-if="message.link_card.author" class="text-[11px] text-neutral-400 truncate">
+              {{ message.link_card.author }}
+            </span>
+          </div>
+          <p class="text-[13px] font-medium text-neutral-800 group-hover:text-pink-700 leading-snug line-clamp-2">
+            {{ message.link_card.title }}
+          </p>
+          <p class="text-[11px] text-neutral-400 mt-1 flex items-center justify-between">
+            <span class="truncate">bilibili.com</span>
+            <span class="text-pink-500 shrink-0 ml-2">去看看 ↗</span>
+          </p>
+        </a>
         <VoiceBar :message="message" @retry="(id) => emit('retryTts', id)" />
       </div>
     </div>

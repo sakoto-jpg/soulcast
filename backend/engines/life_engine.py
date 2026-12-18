@@ -45,12 +45,17 @@ class LifeEngine:
 
         weather_str = await self.weather.get_summary(char.meta.location)
         today_logs = await self.repo.list_life_logs(character_id, today_str)
+        recent_surf = await self.repo.list_recent_surf_items(character_id, hours=36, limit=3)
 
         logs_text = (
             "\n".join(f"- {l.time_label} [{l.activity} / {l.mood}] {l.content}" for l in today_logs)
             if today_logs
             else "（今天还没有记录，这是今天第一条）"
         )
+        surf_block = ""
+        if recent_surf:
+            surf_lines = "\n".join(f"- 《{s.title}》：{s.summary}" for s in recent_surf)
+            surf_block = f"\n\n# 你最近在 B 站看过的回放/动态或刷到的内容（可自然参考，不必强行提）\n{surf_lines}"
 
         user_sched_line = (
             f"\n- {format_user_schedule_context(self.get_user_schedule(), now)}"
@@ -69,7 +74,7 @@ class LifeEngine:
 - 天气：{weather_str or char.meta.location.city}{user_sched_line}
 
 # 今天之前发生的事
-{logs_text}
+{logs_text}{surf_block}
 
 # 输出要求
 严格输出一个 JSON 对象，不要附加任何解释或 Markdown 之外的文字，字段如下：

@@ -43,6 +43,10 @@ class EmotionalDynamics(BaseModel):
 
 
 class SurfingInterests(BaseModel):
+    enabled: bool = True
+    bilibili_uid: str = ""
+    replay_uids: list[str] = Field(default_factory=list)
+    self_search_keywords: list[str] = Field(default_factory=list)
     like: list[str] = Field(default_factory=list)
     dislike: list[str] = Field(default_factory=list)
     share_style: str = ""

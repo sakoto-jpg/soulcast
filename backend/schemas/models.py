@@ -2,6 +2,13 @@ from typing import Literal
 from pydantic import BaseModel
 
 
+class LinkCardOut(BaseModel):
+    title: str
+    url: str
+    author: str = ""
+    tag: str = "B站"
+
+
 class MessageOut(BaseModel):
     id: int
     character_id: str
@@ -10,8 +17,22 @@ class MessageOut(BaseModel):
     group_id: str
     source: Literal["chat", "proactive_life", "proactive_surf"] = "chat"
     emotion: str = ""
+    link_card: LinkCardOut | None = None
     audio_url: str | None = None
     audio_status: Literal["none", "pending", "ready", "failed"] = "none"
+    created_at: str
+
+
+class SurfItemOut(BaseModel):
+    id: int
+    character_id: str
+    source_type: Literal["self_video", "self_replay", "self_dynamic", "self_search"]
+    item_key: str
+    title: str
+    url: str
+    author: str = ""
+    summary: str
+    shared: bool = False
     created_at: str
 
 

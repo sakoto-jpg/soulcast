@@ -65,6 +65,12 @@ hard_rules:
   - "禁止对现实生活中的真人或熟人进行拉郎配，嗑CP仅限二次元作品"
 
 surfing_interests:
+  enabled: true
+  bilibili_uid: "698029620"
+  replay_uids: []
+  self_search_keywords:
+    - "兰音"
+    - "兰音Reine"
   like:
     - "《入间同学入魔了》相关内容（尤其是IF线魔手党外传漫画、角色CP二创与日文同人本）"
     - "轻松日常或温馨治愈向动画番剧（如《猫与龙》《为美好的世界献上祝福》《葬送的芙莉莲》《排球少年》《Re:从零开始的异世界生活》《异世界舅舅》《雾山五行》）"

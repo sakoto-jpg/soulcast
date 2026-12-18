@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from backend.adapters.bilibili import BilibiliAdapter
 from backend.adapters.llm import LLMAdapter
 from backend.adapters.notify import NotifyAdapter
 from backend.adapters.tts_gptsovits import GPTSoVITSAdapter
@@ -22,6 +23,8 @@ from backend.db.repository import Repository
 from backend.engines.life_engine import LifeEngine
 from backend.engines.life_scheduler import LifeScheduler
 from backend.engines.memory_engine import MemoryEngine
+from backend.engines.surf_engine import SurfEngine
+from backend.engines.surf_scheduler import SurfScheduler
 
 logging.basicConfig(
     level=logging.INFO,
@@ -56,6 +59,7 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
         )
         weather = WeatherAdapter()
         notifier = NotifyAdapter(global_cfg.notify_webhook_url, global_cfg.app_public_url)
+        bilibili = BilibiliAdapter(cookie=global_cfg.bilibili_cookie)
 
         chat_service = ChatService(
             repo=repo,
@@ -89,10 +93,19 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
             broadcast=ws_manager.broadcast,
             get_user_schedule=lambda: app.state.global_settings.user_schedule,
         )
+        surf_engine = SurfEngine(
+            repo=repo,
+            loader=loader,
+            llm=llm,
+            bilibili=bilibili,
+            proactive=proactive,
+            broadcast=ws_manager.broadcast,
+        )
         memory_engine = MemoryEngine(repo=repo, loader=loader, llm=llm)
 
         scheduler: AsyncIOScheduler | None = None
         life_scheduler: LifeScheduler | None = None
+        surf_scheduler: SurfScheduler | None = None
         if enable_scheduler:
             scheduler = AsyncIOScheduler()
             life_scheduler = LifeScheduler(
@@ -103,6 +116,16 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
                 enabled=global_cfg.life_engine_enabled,
                 min_minutes=global_cfg.life_interval_min_minutes,
                 max_minutes=global_cfg.life_interval_max_minutes,
+                has_api_key_fn=lambda: bool(app.state.global_settings.llm_api_key.strip()),
+            )
+            surf_scheduler = SurfScheduler(
+                scheduler=scheduler,
+                surf_engine=surf_engine,
+                loader=loader,
+                default_character_id=cfg.default_character_id,
+                enabled=global_cfg.surf_engine_enabled,
+                min_minutes=global_cfg.surf_interval_min_minutes,
+                max_minutes=global_cfg.surf_interval_max_minutes,
                 has_api_key_fn=lambda: bool(app.state.global_settings.llm_api_key.strip()),
             )
 
@@ -125,11 +148,15 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
             )
             scheduler.start()
             life_scheduler.reschedule_all()
+            surf_scheduler.reschedule_all()
             logger.info(
-                "SoulCast scheduler started (enabled=%s, random interval=%d-%dm)",
+                "SoulCast scheduler started (life=%s %d-%dm, surf=%s %d-%dm)",
                 global_cfg.life_engine_enabled,
                 global_cfg.life_interval_min_minutes,
                 global_cfg.life_interval_max_minutes,
+                global_cfg.surf_engine_enabled,
+                global_cfg.surf_interval_min_minutes,
+                global_cfg.surf_interval_max_minutes,
             )
 
         def apply_global_settings(new_cfg: GlobalSettings) -> None:
@@ -144,6 +171,7 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
             tts.timeout_seconds = new_cfg.tts_timeout_seconds
             notifier.webhook_url = new_cfg.notify_webhook_url.strip()
             notifier.app_public_url = new_cfg.app_public_url.strip()
+            bilibili.update_cookie(new_cfg.bilibili_cookie)
             chat_service.tts_global_enabled = new_cfg.tts_enabled
             proactive.tts_global_enabled = new_cfg.tts_enabled
             proactive.quiet_hours_start = new_cfg.quiet_hours_start
@@ -155,6 +183,12 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
                     enabled=new_cfg.life_engine_enabled,
                     min_minutes=new_cfg.life_interval_min_minutes,
                     max_minutes=new_cfg.life_interval_max_minutes,
+                )
+            if surf_scheduler is not None:
+                surf_scheduler.update_config(
+                    enabled=new_cfg.surf_engine_enabled,
+                    min_minutes=new_cfg.surf_interval_min_minutes,
+                    max_minutes=new_cfg.surf_interval_max_minutes,
                 )
 
         app.state.settings = cfg
@@ -168,10 +202,13 @@ def create_app(custom_settings: Settings | None = None, enable_scheduler: bool =
         app.state.tts = tts
         app.state.weather = weather
         app.state.notifier = notifier
+        app.state.bilibili = bilibili
         app.state.chat_service = chat_service
         app.state.proactive = proactive
         app.state.life_engine = life_engine
         app.state.life_scheduler = life_scheduler
+        app.state.surf_engine = surf_engine
+        app.state.surf_scheduler = surf_scheduler
         app.state.memory_engine = memory_engine
 
         yield

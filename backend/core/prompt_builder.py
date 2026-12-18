@@ -2,7 +2,7 @@ from datetime import datetime
 import re
 from zoneinfo import ZoneInfo
 from backend.schemas.character import CharacterConfig
-from backend.schemas.models import LifeLogOut, MemoryOut, MessageOut
+from backend.schemas.models import LifeLogOut, MemoryOut, MessageOut, SurfItemOut
 
 WEEKDAY_ZH = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
 
@@ -117,6 +117,7 @@ def build_system_prompt(
     today_logs: list[LifeLogOut],
     memories: list[MemoryOut],
     user_schedule_context: str = "",
+    recent_surf: list[SurfItemOut] | None = None,
 ) -> str:
     sections: list[str] = []
 
@@ -183,7 +184,24 @@ def build_system_prompt(
     elif char.persona.daily_routine:
         sections.append(f"# 你的日常作息倾向\n{char.persona.daily_routine.strip()}")
 
-    # 6. 相关历史记忆
+    # 6. 近期 B 站见闻（自己的直播回放/动态与自搜发现）
+    if recent_surf:
+        source_labels = {
+            "self_replay": "自己的直播回放",
+            "self_video": "自己的新投稿",
+            "self_dynamic": "自己的B站动态",
+            "self_search": "B站自搜刷到",
+        }
+        surf_lines = [
+            f"- [{source_labels.get(s.source_type, 'B站')} | 《{s.title}》] {s.summary}"
+            for s in recent_surf[:5]
+        ]
+        sections.append(
+            "# 你最近在 B 站看过的回放、动态与自搜见闻（聊到相关话题或想找话聊时可自然提起，不要生硬背诵）\n"
+            + "\n".join(surf_lines)
+        )
+
+    # 7. 相关历史记忆
     if memories:
         mem_lines = [f"- ({m.created_at[:10]}) {m.content}" for m in memories]
         sections.append("# 你们聊过的相关记忆\n" + "\n".join(mem_lines))
@@ -221,6 +239,7 @@ def build_chat_messages(
     recent_messages: list[MessageOut],
     user_input: str,
     user_schedule_context: str = "",
+    recent_surf: list[SurfItemOut] | None = None,
 ) -> list[dict[str, str]]:
     system_prompt = build_system_prompt(
         char=char,
@@ -230,6 +249,7 @@ def build_chat_messages(
         today_logs=today_logs,
         memories=memories,
         user_schedule_context=user_schedule_context,
+        recent_surf=recent_surf,
     )
     msgs: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
 

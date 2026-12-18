@@ -1,8 +1,21 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import json
 import re
 import aiosqlite
 from backend.db.database import Database
-from backend.schemas.models import LifeLogOut, MemoryOut, MessageOut
+from backend.schemas.models import LifeLogOut, LinkCardOut, MemoryOut, MessageOut, SurfItemOut
+
+
+def _parse_link_card(raw: str | None) -> LinkCardOut | None:
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict) and data.get("title") and data.get("url"):
+            return LinkCardOut.model_validate(data)
+    except Exception:
+        return None
+    return None
 
 
 def _row_to_message(row: aiosqlite.Row) -> MessageOut:
@@ -10,6 +23,7 @@ def _row_to_message(row: aiosqlite.Row) -> MessageOut:
     audio_url = f"/api/audio/{audio_path}" if audio_path else None
     keys = row.keys()
     emotion = row["emotion"] if "emotion" in keys and row["emotion"] else ""
+    link_card = _parse_link_card(row["link_card"]) if "link_card" in keys else None
     return MessageOut(
         id=row["id"],
         character_id=row["character_id"],
@@ -18,8 +32,24 @@ def _row_to_message(row: aiosqlite.Row) -> MessageOut:
         group_id=row["group_id"],
         source=row["source"],
         emotion=emotion,
+        link_card=link_card,
         audio_url=audio_url,
         audio_status=row["audio_status"],
+        created_at=row["created_at"],
+    )
+
+
+def _row_to_surf_item(row: aiosqlite.Row) -> SurfItemOut:
+    return SurfItemOut(
+        id=row["id"],
+        character_id=row["character_id"],
+        source_type=row["source_type"],
+        item_key=row["item_key"],
+        title=row["title"],
+        url=row["url"],
+        author=row["author"],
+        summary=row["summary"],
+        shared=bool(row["shared"]),
         created_at=row["created_at"],
     )
 
@@ -54,15 +84,22 @@ class Repository:
         source: str = "chat",
         emotion: str = "",
         audio_status: str = "none",
+        link_card: LinkCardOut | dict | None = None,
     ) -> MessageOut:
+        card_json = ""
+        if link_card is not None:
+            if isinstance(link_card, LinkCardOut):
+                card_json = link_card.model_dump_json()
+            else:
+                card_json = json.dumps(link_card, ensure_ascii=False)
         async with self.db.connect() as conn:
             conn.row_factory = aiosqlite.Row
             cursor = await conn.execute(
                 """
-                INSERT INTO messages (character_id, role, content, group_id, source, emotion, audio_status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO messages (character_id, role, content, group_id, source, emotion, link_card, audio_status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (character_id, role, content, group_id, source, emotion, audio_status, created_at),
+                (character_id, role, content, group_id, source, emotion, card_json, audio_status, created_at),
             )
             msg_id = cursor.lastrowid
             await conn.commit()
@@ -340,3 +377,80 @@ class Repository:
                 (key, value, now),
             )
             await conn.commit()
+
+    # ===== Surf Items (B站冲浪与回放见闻) =====
+
+    async def has_surf_item(self, character_id: str, item_key: str) -> bool:
+        async with self.db.connect() as conn:
+            cur = await conn.execute(
+                "SELECT 1 FROM surf_items WHERE character_id = ? AND item_key = ? LIMIT 1",
+                (character_id, item_key),
+            )
+            return (await cur.fetchone()) is not None
+
+    async def add_surf_item(
+        self,
+        character_id: str,
+        source_type: str,
+        item_key: str,
+        title: str,
+        url: str,
+        author: str,
+        summary: str,
+        created_at: str,
+        shared: bool = False,
+    ) -> SurfItemOut:
+        async with self.db.connect() as conn:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO surf_items
+                    (character_id, source_type, item_key, title, url, author, summary, shared, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (character_id, source_type, item_key, title, url, author, summary, 1 if shared else 0, created_at),
+            )
+            await conn.commit()
+            cur = await conn.execute(
+                "SELECT * FROM surf_items WHERE character_id = ? AND item_key = ?",
+                (character_id, item_key),
+            )
+            row = await cur.fetchone()
+            return _row_to_surf_item(row)
+
+    async def mark_surf_item_shared(self, item_id: int) -> None:
+        async with self.db.connect() as conn:
+            await conn.execute("UPDATE surf_items SET shared = 1 WHERE id = ?", (item_id,))
+            await conn.commit()
+
+    async def list_surf_items(self, character_id: str, limit: int = 20) -> list[SurfItemOut]:
+        async with self.db.connect() as conn:
+            conn.row_factory = aiosqlite.Row
+            cur = await conn.execute(
+                "SELECT * FROM surf_items WHERE character_id = ? ORDER BY id DESC LIMIT ?",
+                (character_id, limit),
+            )
+            rows = await cur.fetchall()
+            return [_row_to_surf_item(r) for r in rows]
+
+    async def list_recent_surf_items(
+        self,
+        character_id: str,
+        hours: int = 48,
+        limit: int = 5,
+    ) -> list[SurfItemOut]:
+        items = await self.list_surf_items(character_id, limit=max(limit * 2, 10))
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        recent: list[SurfItemOut] = []
+        for item in items:
+            try:
+                dt = datetime.fromisoformat(item.created_at)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if dt >= cutoff:
+                    recent.append(item)
+            except Exception:
+                recent.append(item)
+            if len(recent) >= limit:
+                break
+        return recent

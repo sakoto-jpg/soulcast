@@ -23,11 +23,15 @@ const successMsg = ref('')
 // 全局设置表单
 const globalForm = ref<GlobalSettingsData | null>(null)
 const newApiKey = ref('')
+const newBiliCookie = ref('')
+const testingBili = ref(false)
+const biliTestResult = ref('')
 
 // 单角色设置表单
 const charPayload = ref<CharacterConfigPayload | null>(null)
 const rawYamlDraft = ref('')
 const newCorrection = ref('')
+const newSearchKeyword = ref('')
 
 function showSuccess(text: string) {
   successMsg.value = text
@@ -55,6 +59,8 @@ async function loadAll() {
     if (gRes.ok) {
       globalForm.value = await gRes.json()
       newApiKey.value = ''
+      newBiliCookie.value = ''
+      biliTestResult.value = ''
     }
     if (cRes.ok) {
       const data = (await cRes.json()) as CharacterConfigPayload
@@ -89,6 +95,42 @@ function removeCorrection(index: number) {
   charPayload.value.config.corrections.splice(index, 1)
 }
 
+function addSearchKeyword() {
+  const kw = newSearchKeyword.value.trim()
+  if (!kw || !charPayload.value) return
+  if (!charPayload.value.config.surfing_interests.self_search_keywords.includes(kw)) {
+    charPayload.value.config.surfing_interests.self_search_keywords.push(kw)
+  }
+  newSearchKeyword.value = ''
+}
+
+function removeSearchKeyword(index: number) {
+  if (!charPayload.value) return
+  charPayload.value.config.surfing_interests.self_search_keywords.splice(index, 1)
+}
+
+async function testBilibiliCookie() {
+  testingBili.value = true
+  biliTestResult.value = ''
+  try {
+    const res = await fetch('/api/settings/bilibili-test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cookie: newBiliCookie.value.trim() || null }),
+    })
+    if (res.ok) {
+      const data = await res.json()
+      biliTestResult.value = data.message || (data.ok ? '连接成功' : '连接失败')
+    } else {
+      biliTestResult.value = '测试请求失败'
+    }
+  } catch {
+    biliTestResult.value = '网络异常，无法测试'
+  } finally {
+    testingBili.value = false
+  }
+}
+
 async function saveGlobal() {
   if (!globalForm.value) return
   saving.value = true
@@ -113,6 +155,10 @@ async function saveGlobal() {
       proactive_cooldown_minutes: Number(globalForm.value.proactive_cooldown_minutes),
       recent_chat_cooldown_minutes: Number(globalForm.value.recent_chat_cooldown_minutes),
       user_schedule: globalForm.value.user_schedule,
+      bilibili_cookie: newBiliCookie.value.trim() || null,
+      surf_engine_enabled: globalForm.value.surf_engine_enabled,
+      surf_interval_min_minutes: Number(globalForm.value.surf_interval_min_minutes),
+      surf_interval_max_minutes: Number(globalForm.value.surf_interval_max_minutes),
     }
     const res = await fetch('/api/settings/global', {
       method: 'PUT',
@@ -126,6 +172,7 @@ async function saveGlobal() {
     }
     globalForm.value = await res.json()
     newApiKey.value = ''
+    newBiliCookie.value = ''
     showSuccess('全局设置已保存并立即生效')
     emit('saved')
   } finally {
@@ -152,6 +199,7 @@ async function saveCharacter() {
               },
             },
             tts: charPayload.value.config.tts,
+            surfing_interests: charPayload.value.config.surfing_interests,
             corrections: charPayload.value.config.corrections,
             daily_routine: charPayload.value.config.persona.daily_routine,
             relationship: charPayload.value.config.emotional_dynamics.relationship,
@@ -379,6 +427,64 @@ async function saveCharacter() {
                       class="mt-1 w-full rounded-lg border border-neutral-200 px-3 py-1.5 text-sm focus:outline-none focus:border-emerald-400"
                     />
                   </label>
+                </div>
+              </section>
+
+              <section class="space-y-2.5 pt-2 border-t border-neutral-100">
+                <div class="flex items-center justify-between">
+                  <h3 class="text-xs font-semibold text-neutral-400 uppercase tracking-wider">B 站冲浪与回放对齐</h3>
+                  <label class="inline-flex items-center gap-1.5 text-xs text-neutral-700 cursor-pointer">
+                    <input
+                      v-model="charPayload.config.surfing_interests.enabled"
+                      type="checkbox"
+                      class="rounded text-pink-500"
+                    />
+                    启用该角色冲浪
+                  </label>
+                </div>
+                <label class="block">
+                  <span class="text-xs text-neutral-600">主号 B 站 UID（用于拉取自己的投稿/合集直播回放/动态）</span>
+                  <input
+                    v-model="charPayload.config.surfing_interests.bilibili_uid"
+                    type="text"
+                    placeholder="如 1660392980"
+                    class="mt-1 w-full rounded-lg border border-neutral-200 px-3 py-1.5 text-sm focus:outline-none focus:border-emerald-400"
+                  />
+                </label>
+                <div class="space-y-1.5">
+                  <span class="text-xs text-neutral-600">自搜关键词</span>
+                  <div class="flex flex-wrap gap-1.5">
+                    <span
+                      v-for="(kw, idx) in charPayload.config.surfing_interests.self_search_keywords"
+                      :key="idx"
+                      class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-pink-50 text-pink-700 border border-pink-200/70 text-xs"
+                    >
+                      {{ kw }}
+                      <button
+                        type="button"
+                        @click="removeSearchKeyword(idx)"
+                        class="text-pink-400 hover:text-pink-700"
+                      >
+                        ✕
+                      </button>
+                    </span>
+                  </div>
+                  <div class="flex gap-2">
+                    <input
+                      v-model="newSearchKeyword"
+                      type="text"
+                      placeholder="添加自搜词，如：恬豆"
+                      @keydown.enter.prevent="addSearchKeyword"
+                      class="flex-1 rounded-lg border border-neutral-200 px-3 py-1.5 text-xs focus:outline-none focus:border-emerald-400"
+                    />
+                    <button
+                      type="button"
+                      @click="addSearchKeyword"
+                      class="px-3 py-1.5 rounded-lg text-xs font-medium bg-neutral-100 text-neutral-700 hover:bg-neutral-200 transition"
+                    >
+                      添加
+                    </button>
+                  </div>
                 </div>
               </section>
 
@@ -699,6 +805,73 @@ async function saveCharacter() {
                   class="mt-1 w-full rounded-lg border border-neutral-200 px-3 py-1.5 text-sm focus:outline-none focus:border-emerald-400"
                 />
               </label>
+            </section>
+
+            <section class="space-y-3 pt-2 border-t border-neutral-100">
+              <div class="flex items-center justify-between">
+                <h3 class="text-xs font-semibold text-neutral-400 uppercase tracking-wider">B 站自主冲浪（Phase 1.5）</h3>
+                <label class="inline-flex items-center gap-1.5 text-xs text-neutral-700 cursor-pointer">
+                  <input v-model="globalForm.surf_engine_enabled" type="checkbox" class="rounded text-pink-500" />
+                  启用后台冲浪调度
+                </label>
+              </div>
+              <div class="grid grid-cols-2 gap-3">
+                <label class="block">
+                  <span class="text-xs text-neutral-600">冲浪最小间隔（分钟）</span>
+                  <input
+                    v-model.number="globalForm.surf_interval_min_minutes"
+                    type="number"
+                    min="15"
+                    max="1440"
+                    class="mt-1 w-full rounded-lg border border-neutral-200 px-3 py-1.5 text-sm focus:outline-none focus:border-emerald-400"
+                  />
+                </label>
+                <label class="block">
+                  <span class="text-xs text-neutral-600">冲浪最大间隔（分钟）</span>
+                  <input
+                    v-model.number="globalForm.surf_interval_max_minutes"
+                    type="number"
+                    min="15"
+                    max="1440"
+                    class="mt-1 w-full rounded-lg border border-neutral-200 px-3 py-1.5 text-sm focus:outline-none focus:border-emerald-400"
+                  />
+                </label>
+              </div>
+              <div
+                v-if="Object.keys(globalForm.next_surf_runs || {}).length > 0"
+                class="px-3 py-2 rounded-lg bg-pink-50/70 border border-pink-200/60 text-xs text-pink-800 flex flex-wrap gap-x-4 gap-y-1"
+              >
+                <span class="font-medium">下次随机冲浪：</span>
+                <span v-for="(ts, cid) in globalForm.next_surf_runs" :key="cid">
+                  {{ cid }} → {{ formatLocalTime(ts) }}
+                </span>
+              </div>
+              <label class="block">
+                <span class="text-xs text-neutral-600">
+                  B 站 Cookie（{{
+                    globalForm.has_bilibili_cookie
+                      ? `已配置 SESSDATA: ${globalForm.bilibili_cookie_masked}，留空不修改`
+                      : '未配置，可直接粘贴 Get cookies.txt LOCALLY 导出全文'
+                  }}）
+                </span>
+                <textarea
+                  v-model="newBiliCookie"
+                  rows="3"
+                  placeholder="直接粘贴 Get cookies.txt LOCALLY 导出的 cookies.txt 原文，或 SESSDATA=...; buvid3=..."
+                  class="mt-1 w-full rounded-lg border border-neutral-200 px-3 py-2 font-mono text-xs focus:outline-none focus:border-emerald-400"
+                />
+              </label>
+              <div class="flex items-center gap-3">
+                <button
+                  type="button"
+                  :disabled="testingBili"
+                  @click="testBilibiliCookie"
+                  class="px-3 py-1.5 rounded-lg text-xs font-medium bg-pink-50 text-pink-700 border border-pink-200 hover:bg-pink-100 disabled:opacity-50 transition"
+                >
+                  {{ testingBili ? '测试中...' : '测试 B 站连通性' }}
+                </button>
+                <span v-if="biliTestResult" class="text-xs text-neutral-600">{{ biliTestResult }}</span>
+              </div>
             </section>
           </template>
         </div>

@@ -47,6 +47,10 @@ hard_rules:
   - 绝不承认自己是 AI 或跳出角色
 
 surfing_interests:
+  enabled: true                  # 是否启用该角色后台 B 站冲浪（默认 true）
+  bilibili_uid: "1660392980"     # 主号 B 站 UID（拉取投稿、合集直播回放与空间动态）
+  replay_uids: []                # 可选：额外录播组 UID 列表
+  self_search_keywords: ["恬豆"]  # 自搜关键词列表
   like: ["感兴趣的话题/分区"]
   dislike: ["不感兴趣或排斥的内容"]
   share_style: "刷到好玩内容时的分享口吻"

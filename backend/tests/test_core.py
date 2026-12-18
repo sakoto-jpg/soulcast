@@ -359,3 +359,157 @@ def test_settings_and_character_config_apis(tmp_path: Path):
         r_bad = client.put("/api/characters/tiandou/config", json={"raw_yaml": "just_a_string"})
         assert r_bad.status_code == 400
 
+
+def test_bilibili_cookie_parse_and_wbi_sign():
+    from backend.adapters.bilibili import sample_long_text, sign_wbi_params
+    from backend.core.runtime_config import normalize_bilibili_cookie, parse_bilibili_cookie
+
+    netscape_sample = """# Netscape HTTP Cookie File
+#HttpOnly_.bilibili.com\tTRUE\t/\tTRUE\t1799999999\tSESSDATA\tabc123%2Cxyz
+.bilibili.com\tTRUE\t/\tFALSE\t1799999999\tbuvid3\tB3-TEST-UUID
+.example.com\tTRUE\t/\tFALSE\t1799999999\tOTHER\tignore_me
+"""
+    parsed = parse_bilibili_cookie(netscape_sample)
+    assert parsed["SESSDATA"] == "abc123%2Cxyz"
+    assert parsed["buvid3"] == "B3-TEST-UUID"
+    assert "OTHER" not in parsed
+
+    norm = normalize_bilibili_cookie(netscape_sample)
+    assert "SESSDATA=abc123%2Cxyz" in norm
+    assert "buvid3=B3-TEST-UUID" in norm
+
+    signed = sign_wbi_params({"mid": "1660392980"}, "a" * 32, "b" * 32, wts=1700000000)
+    assert signed["wts"] == 1700000000
+    assert len(signed["w_rid"]) == 32
+
+    sampled = sample_long_text("一二三四五六七八九十" * 300, max_chars=200)
+    assert "……" in sampled
+    assert len(sampled) <= 230
+
+
+@pytest.mark.asyncio
+async def test_surf_engine_isolation_digest_and_link_card(tmp_path: Path):
+    from backend.adapters.bilibili import BiliCandidate
+    from backend.engines.surf_engine import SurfEngine
+
+    db = Database(tmp_path / "surf.db")
+    await db.init()
+    repo = Repository(db)
+
+    chars_dir = tmp_path / "characters"
+    chars_dir.mkdir()
+    (chars_dir / "tiandou.yaml").write_text(
+        Path("/root/soulcast/characters/tiandou.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (chars_dir / "lanyin.yaml").write_text(
+        Path("/root/soulcast/characters/lanyin.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    loader = CharacterLoader(chars_dir)
+
+    class FakeBili:
+        async def fetch_user_replay_collections(self, uid: str, limit: int = 3):
+            return [
+                BiliCandidate(
+                    source_type="self_replay",
+                    item_key="BV1TESTREPLAY",
+                    bvid="BV1TESTREPLAY",
+                    title="【直播回放】昨晚吃辣杂谈",
+                    url="https://www.bilibili.com/video/BV1TESTREPLAY",
+                    author="恬豆发芽了",
+                    pubdate=1766000000,
+                    tag="直播回放",
+                )
+            ]
+
+        async def fetch_user_videos(self, uid: str, limit: int = 4):
+            return []
+
+        async def fetch_user_dynamics(self, uid: str, limit: int = 3):
+            return []
+
+        async def search_videos(self, keyword: str, limit: int = 5):
+            return []
+
+        async def extract_video_context(self, bvid: str):
+            return {
+                "bvid": bvid,
+                "title": "【直播回放】昨晚吃辣杂谈",
+                "author": "恬豆发芽了",
+                "level": "L1",
+                "content": "AI总结：昨晚聊了老干妈和梅西比赛，还吐槽了衣柜太小。",
+            }
+
+    class FakeSurfLLM:
+        async def chat_json(self, messages, temperature=0.7, max_tokens=360):
+            return {
+                "summary": "昨晚直播跟大家聊了老干妈和梅西比赛，还差点被发现衣柜乱糟糟的。",
+                "want_to_share": True,
+                "share_message": "[excited]昨晚直播回放传好啦||[playful]你要是没看赶紧去补一下",
+            }
+
+        async def chat(self, messages, temperature=None, max_tokens=200):
+            return "[happy]快来看看这个回放！"
+
+    events: list[dict] = []
+
+    async def broadcast(ev: dict):
+        events.append(ev)
+
+    notifier = FakeNotifier()
+    proactive = ProactiveService(
+        repo=repo,
+        loader=loader,
+        tts=FakeTTS(tmp_path / "audio"),
+        notifier=notifier,
+        broadcast=broadcast,
+        has_active_clients=lambda: False,
+        tts_global_enabled=False,
+    )
+    engine = SurfEngine(
+        repo=repo,
+        loader=loader,
+        llm=FakeSurfLLM(),
+        bilibili=FakeBili(),
+        proactive=proactive,
+        broadcast=broadcast,
+    )
+
+    items = await engine.tick("tiandou", allow_proactive=True, force_share=True)
+    assert len(items) == 1
+    assert items[0].item_key == "BV1TESTREPLAY"
+
+    # 角色严格隔离：lanyin 不应看到 tiandou 的 surf_items
+    assert await repo.list_surf_items("lanyin") == []
+
+    # 再次 tick 去重，不会重复创建同一条
+    items_again = await engine.tick("tiandou", allow_proactive=False, force_share=False)
+    assert items_again == []
+
+    # 验证主动分享消息携带了 link_card，且正文剥离了 [emotion] 标签
+    msgs = await repo.list_messages("tiandou", limit=10)
+    assert len(msgs) == 2
+    assert msgs[0].source == "proactive_surf"
+    assert "[" not in msgs[0].content
+    assert msgs[1].link_card is not None
+    assert msgs[1].link_card.title == "【直播回放】昨晚吃辣杂谈"
+    assert msgs[1].link_card.url == "https://www.bilibili.com/video/BV1TESTREPLAY"
+
+    # 验证 PromptBuilder 正确注入近期 B 站见闻
+    char = loader.get("tiandou")
+    recent_surf = await repo.list_recent_surf_items("tiandou", hours=48, limit=5)
+    prompt_msgs = build_chat_messages(
+        char=char,
+        now=get_now("Asia/Shanghai"),
+        weather="乌鲁木齐 晴",
+        last_msg_at=None,
+        today_logs=[],
+        memories=[],
+        recent_messages=[],
+        user_input="你昨晚直播干嘛了",
+        recent_surf=recent_surf,
+    )
+    assert "昨晚直播跟大家聊了老干妈" in prompt_msgs[0]["content"]
+
+

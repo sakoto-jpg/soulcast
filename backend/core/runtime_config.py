@@ -84,6 +84,61 @@ def mask_secret(secret: str) -> str:
     return f"{s[:4]}{'*' * min(12, len(s) - 8)}{s[-4:]}"
 
 
+_BILI_COOKIE_KEYS = ("SESSDATA", "bili_jct", "DedeUserID", "buvid3", "buvid4", "b_nut", "CURRENT_FNVAL")
+
+
+def parse_bilibili_cookie(raw: str) -> dict[str, str]:
+    """解析 Get cookies.txt LOCALLY 导出的 Netscape cookies.txt 或常规 Cookie Header 字符串。"""
+    text = (raw or "").strip()
+    if not text:
+        return {}
+
+    cookies: dict[str, str] = {}
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    netscape_hits = 0
+
+    for line in lines:
+        if line.startswith("#") and not line.startswith("#HttpOnly_"):
+            continue
+        clean_line = line[len("#HttpOnly_") :] if line.startswith("#HttpOnly_") else line
+        parts = clean_line.split("\t")
+        if len(parts) >= 7:
+            domain = parts[0].lower()
+            name = parts[5].strip()
+            value = parts[6].strip()
+            if "bilibili.com" in domain and name and value:
+                cookies[name] = value
+                netscape_hits += 1
+
+    if netscape_hits == 0:
+        # 按常规 Cookie Header（k=v; k2=v2）解析
+        flat = text.replace("\n", "; ")
+        for seg in flat.split(";"):
+            if "=" not in seg:
+                continue
+            k, v = seg.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k and v:
+                cookies[k] = v
+
+    return cookies
+
+
+def normalize_bilibili_cookie(raw: str) -> str:
+    """规范化并仅保留 B 站核心 Cookie 字段，避免在数据库中冗余存储无关 Cookie。"""
+    parsed = parse_bilibili_cookie(raw)
+    if not parsed:
+        return ""
+    selected: list[str] = []
+    for key in _BILI_COOKIE_KEYS:
+        if key in parsed:
+            selected.append(f"{key}={parsed[key]}")
+    if not selected:
+        # 若未命中已知键，保留原解析结果
+        selected = [f"{k}={v}" for k, v in parsed.items()]
+    return "; ".join(selected)
+
+
 class GlobalSettings(BaseModel):
     # LLM
     llm_base_url: str = "https://api.deepseek.com/v1"
@@ -110,10 +165,18 @@ class GlobalSettings(BaseModel):
     recent_chat_cooldown_minutes: int = Field(default=60, ge=0, le=1440)
     user_schedule: UserSchedule = Field(default_factory=UserSchedule)
 
+    # 自主冲浪引擎 (B站)
+    bilibili_cookie: str = ""
+    surf_engine_enabled: bool = True
+    surf_interval_min_minutes: int = Field(default=180, ge=15, le=1440)
+    surf_interval_max_minutes: int = Field(default=360, ge=15, le=1440)
+
     @model_validator(mode="after")
     def _validate_interval(self) -> "GlobalSettings":
         if self.life_interval_max_minutes < self.life_interval_min_minutes:
             self.life_interval_max_minutes = self.life_interval_min_minutes
+        if self.surf_interval_max_minutes < self.surf_interval_min_minutes:
+            self.surf_interval_max_minutes = self.surf_interval_min_minutes
         return self
 
     @classmethod
@@ -135,6 +198,10 @@ class GlobalSettings(BaseModel):
             quiet_hours_end=cfg.quiet_hours_end,
             proactive_cooldown_minutes=cfg.proactive_cooldown_minutes,
             recent_chat_cooldown_minutes=cfg.recent_chat_cooldown_minutes,
+            bilibili_cookie=normalize_bilibili_cookie(cfg.bilibili_cookie),
+            surf_engine_enabled=cfg.surf_engine_enabled,
+            surf_interval_min_minutes=cfg.surf_interval_min_minutes,
+            surf_interval_max_minutes=cfg.surf_interval_max_minutes,
         )
 
 
@@ -160,6 +227,11 @@ class GlobalSettingsUpdate(BaseModel):
     recent_chat_cooldown_minutes: int = Field(ge=0, le=1440)
     user_schedule: UserSchedule = Field(default_factory=UserSchedule)
 
+    bilibili_cookie: str | None = None  # 传空或 None 表示保留原 Cookie
+    surf_engine_enabled: bool = True
+    surf_interval_min_minutes: int = Field(default=180, ge=15, le=1440)
+    surf_interval_max_minutes: int = Field(default=360, ge=15, le=1440)
+
 
 class GlobalSettingsOut(BaseModel):
     llm_base_url: str
@@ -183,14 +255,23 @@ class GlobalSettingsOut(BaseModel):
     proactive_cooldown_minutes: int
     recent_chat_cooldown_minutes: int
     user_schedule: UserSchedule = Field(default_factory=UserSchedule)
+    has_bilibili_cookie: bool = False
+    bilibili_cookie_masked: str = ""
+    surf_engine_enabled: bool = True
+    surf_interval_min_minutes: int = 180
+    surf_interval_max_minutes: int = 360
     next_life_runs: dict[str, str] = Field(default_factory=dict)
+    next_surf_runs: dict[str, str] = Field(default_factory=dict)
 
     @classmethod
     def from_settings(
         cls,
         g: GlobalSettings,
         next_life_runs: dict[str, str] | None = None,
+        next_surf_runs: dict[str, str] | None = None,
     ) -> "GlobalSettingsOut":
+        parsed_ck = parse_bilibili_cookie(g.bilibili_cookie)
+        sess_mask = mask_secret(parsed_ck.get("SESSDATA", "")) if parsed_ck else mask_secret(g.bilibili_cookie)
         return cls(
             llm_base_url=g.llm_base_url,
             has_api_key=bool(g.llm_api_key.strip()),
@@ -210,7 +291,13 @@ class GlobalSettingsOut(BaseModel):
             proactive_cooldown_minutes=g.proactive_cooldown_minutes,
             recent_chat_cooldown_minutes=g.recent_chat_cooldown_minutes,
             user_schedule=g.user_schedule,
+            has_bilibili_cookie=bool(g.bilibili_cookie.strip()),
+            bilibili_cookie_masked=sess_mask,
+            surf_engine_enabled=g.surf_engine_enabled,
+            surf_interval_min_minutes=g.surf_interval_min_minutes,
+            surf_interval_max_minutes=g.surf_interval_max_minutes,
             next_life_runs=next_life_runs or {},
+            next_surf_runs=next_surf_runs or {},
         )
 
 
@@ -241,6 +328,11 @@ async def save_global_settings(
         data["llm_api_key"] = current.llm_api_key
     else:
         data["llm_api_key"] = data["llm_api_key"].strip()
+
+    if not (data.get("bilibili_cookie") or "").strip():
+        data["bilibili_cookie"] = current.bilibili_cookie
+    else:
+        data["bilibili_cookie"] = normalize_bilibili_cookie(data["bilibili_cookie"])
 
     merged = GlobalSettings.model_validate(data)
     await repo.set_state(RUNTIME_SETTINGS_KEY, merged.model_dump_json())

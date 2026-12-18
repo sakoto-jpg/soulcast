@@ -8,7 +8,7 @@ import MessageBubble from './components/MessageBubble.vue'
 import SettingsModal from './components/SettingsModal.vue'
 import { useAudioPlayer } from './composables/useAudioPlayer'
 import { useWebSocket } from './composables/useWebSocket'
-import type { CharacterStatus, CharacterSummary, LifeLogItem, MessageItem, WSEvent } from './types'
+import type { CharacterStatus, CharacterSummary, LifeLogItem, MessageItem, SurfItemData, WSEvent } from './types'
 
 const STORAGE_CHAR_KEY = 'soulcast_active_character'
 
@@ -20,10 +20,12 @@ const unreadCounts = ref<Record<string, number>>({})
 const status = ref<CharacterStatus | null>(null)
 const messages = ref<MessageItem[]>([])
 const lifeLogs = ref<LifeLogItem[]>([])
+const surfItems = ref<SurfItemData[]>([])
 const typing = ref(false)
 const drawerOpen = ref(false)
 const settingsOpen = ref(false)
 const triggeringLife = ref(false)
+const triggeringSurf = ref(false)
 const errorBanner = ref('')
 const listRef = ref<HTMLElement | null>(null)
 
@@ -146,6 +148,13 @@ function handleWsEvent(event: WSEvent) {
         if (log.weather_snapshot) status.value.weather = log.weather_snapshot
       }
     }
+  } else if (event.type === 'surf_item' && event.data) {
+    const item = event.data as SurfItemData
+    if (!currentId || item.character_id === currentId) {
+      if (!surfItems.value.some((s) => s.id === item.id)) {
+        surfItems.value.unshift(item)
+      }
+    }
   } else if (event.type === 'tts_toggled' && event.data && status.value) {
     status.value.tts_enabled = Boolean(event.data.enabled)
   } else if (event.type === 'error' && event.data?.message) {
@@ -177,10 +186,11 @@ async function loadCharacterData(characterId?: string, resetScroll = true) {
   const msgQs = characterId
     ? `?character_id=${encodeURIComponent(characterId)}&limit=60`
     : '?limit=60'
-  const [statusRes, msgRes, lifeRes] = await Promise.all([
+  const [statusRes, msgRes, lifeRes, surfRes] = await Promise.all([
     fetch(`/api/status${qs}`),
     fetch(`/api/messages${msgQs}`),
     fetch(`/api/life-logs${qs}`),
+    fetch(`/api/surf-items${qs}`),
   ])
   if (statusRes.ok) {
     status.value = await statusRes.json()
@@ -194,6 +204,7 @@ async function loadCharacterData(characterId?: string, resetScroll = true) {
   }
   if (msgRes.ok) messages.value = await msgRes.json()
   if (lifeRes.ok) lifeLogs.value = await lifeRes.json()
+  if (surfRes.ok) surfItems.value = await surfRes.json()
   typing.value = false
   if (resetScroll) {
     scrollToBottom(false)
@@ -305,6 +316,31 @@ async function handleTriggerLife(forceProactive: boolean) {
   }
 }
 
+async function handleTriggerSurf(forceShare: boolean) {
+  triggeringSurf.value = true
+  errorBanner.value = ''
+  try {
+    const res = await fetch('/api/surf-items/trigger', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        character_id: status.value?.id,
+        allow_proactive: true,
+        force_share: forceShare,
+      }),
+    })
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: '冲浪触发失败' }))
+      errorBanner.value = err.detail || '冲浪触发失败'
+    } else {
+      const surfRes = await fetch(`/api/surf-items?character_id=${encodeURIComponent(status.value?.id || '')}`)
+      if (surfRes.ok) surfItems.value = await surfRes.json()
+    }
+  } finally {
+    triggeringSurf.value = false
+  }
+}
+
 function updateViewportMetrics() {
   isDesktop.value = window.innerWidth >= 768
   const vv = window.visualViewport
@@ -413,10 +449,13 @@ onUnmounted(() => {
     <LifeDrawer
       :open="drawerOpen"
       :logs="lifeLogs"
+      :surf-items="surfItems"
       :triggering="triggeringLife"
+      :triggering-surf="triggeringSurf"
       :character-name="status?.name || '她'"
       @close="drawerOpen = false"
       @trigger-life="handleTriggerLife"
+      @trigger-surf="handleTriggerSurf"
     />
 
     <SettingsModal

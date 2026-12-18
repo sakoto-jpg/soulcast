@@ -8,7 +8,7 @@ from backend.adapters.tts_gptsovits import GPTSoVITSAdapter
 from backend.core.character_loader import CharacterLoader
 from backend.core.prompt_builder import get_now, split_emotion_bubbles
 from backend.db.repository import Repository
-from backend.schemas.models import MessageOut
+from backend.schemas.models import LinkCardOut, MessageOut
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +88,7 @@ class ProactiveService:
         raw_text: str,
         source: str = "proactive_life",
         force: bool = False,
+        link_card: LinkCardOut | None = None,
     ) -> list[MessageOut]:
         char = self.loader.get(character_id)
         now = get_now(char.meta.timezone)
@@ -107,6 +108,7 @@ class ProactiveService:
         plain_texts: list[str] = []
         for idx, (emotion, bubble) in enumerate(bubbles):
             plain_texts.append(bubble)
+            card_for_msg = link_card if idx == len(bubbles) - 1 else None
             msg = await self.repo.add_message(
                 character_id=character_id,
                 role="assistant",
@@ -116,6 +118,7 @@ class ProactiveService:
                 source=source,
                 emotion=emotion,
                 audio_status="pending" if should_tts else "none",
+                link_card=card_for_msg,
             )
             created.append(msg)
             await self.broadcast({"type": "message", "data": msg.model_dump()})
@@ -129,6 +132,8 @@ class ProactiveService:
         # 当网页端无活跃连接（或始终需要提醒）时，通过企业微信推送
         if not self.has_active_clients() or force:
             joined = "\n".join(plain_texts)
+            if link_card is not None:
+                joined += f"\n\n[{link_card.tag}] {link_card.title}\n{link_card.url}"
             await self.notifier.send(char.meta.name, joined)
 
         return created

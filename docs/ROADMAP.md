@@ -21,9 +21,9 @@
 ## 计划中
 
 ### Phase 1.5：自主冲浪引擎（Surf Engine）
-- [ ] **信息源抓取适配器**：支持 B 站热门 / 指定 UP 主动态 / RSSHub 订阅拉取
-- [ ] **按人设兴趣过滤**：直接读取角色 YAML 中的 `surfing_interests`（`like` / `dislike` / `share_style`），由 LLM 判定是否产生分享欲或吐槽欲
-- [ ] **主动分享破冰**：复用现有 `ProactiveService`（`source="proactive_surf"`），自动写入聊天记录并触发 WebSocket / 企业微信提醒
+- [x] **B 站适配器与三级轻量化提炼漏斗（BilibiliAdapter）**：支持 WBI 动态签名与 `Get cookies.txt LOCALLY` 格式 Cookie 自动解析；抓取主号投稿、合集直播回放、空间动态及关键词自搜，按 L1（官方 AI 总结）→ L2（官方字幕抽样）→ L3（简介+热门评论）降级提炼
+- [x] **按角色严格隔离的兴趣过滤与静默见闻沉淀（SurfEngine & SurfScheduler）**：直接读取角色 YAML 中的 `surfing_interests`（`bilibili_uid` / `self_search_keywords` / `like` / `dislike` / `share_style`），独立随机调度并静默写入 `surf_items` 注入日常对话与生活引擎
+- [x] **主动分享破冰与轻量标题卡片**：复用 `ProactiveService`（`source="proactive_surf"` + `link_card`），前端渲染仿微信轻量 B 站卡片、动态抽屉新增「B站冲浪」页签、设置中心支持 Cookie 测试与单角色 UID/自搜词管理
 
 ### Phase 2：交互体验与记忆增强（按需推进）
 - [ ] **历史消息上拉分页加载**：前端对接后端已有的 `GET /api/messages?before_id=...`

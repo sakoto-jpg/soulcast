@@ -77,12 +77,13 @@ class ChatService:
         await self.broadcast({"type": "typing", "data": {"character_id": character_id, "typing": True}})
 
         try:
-            # 2. 收集实时上下文（天气、今日生活日志、相关记忆、最近对话）
-            weather_str, today_logs, memories, recent = await asyncio.gather(
+            # 2. 收集实时上下文（天气、今日生活日志、相关记忆、最近对话、近期 B 站见闻）
+            weather_str, today_logs, memories, recent, recent_surf = await asyncio.gather(
                 self.weather.get_summary(char.meta.location),
                 self.repo.list_life_logs(character_id, now.strftime("%Y-%m-%d")),
                 self.repo.search_memories(character_id, text, limit=4),
                 self.repo.list_messages(character_id, limit=24),
+                self.repo.list_recent_surf_items(character_id, hours=48, limit=5),
             )
             # recent 包含刚刚插入的 user_msg，去掉最后一条避免重复
             history_before_current = [m for m in recent if m.id != user_msg.id]
@@ -103,6 +104,7 @@ class ChatService:
                 recent_messages=history_before_current,
                 user_input=text,
                 user_schedule_context=user_sched_ctx,
+                recent_surf=recent_surf,
             )
 
             # 3. 调用 LLM 流式生成口语回复，每产出一个完整气泡立刻落库、推送并触发流式 TTS

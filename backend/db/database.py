@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS messages (
     group_id TEXT NOT NULL,
     source TEXT NOT NULL DEFAULT 'chat',
     emotion TEXT NOT NULL DEFAULT '',
+    link_card TEXT NOT NULL DEFAULT '',
     audio_path TEXT,
     audio_status TEXT NOT NULL DEFAULT 'none',
     created_at TEXT NOT NULL
@@ -53,6 +54,23 @@ CREATE TABLE IF NOT EXISTS app_state (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS surf_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    character_id TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL,
+    author TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL,
+    shared INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE(character_id, item_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_surf_items_char_created
+ON surf_items(character_id, id DESC);
 """
 
 FTS_TRIGRAM_SQL = """
@@ -83,11 +101,13 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         async with aiosqlite.connect(self.db_path) as db:
             await db.executescript(SCHEMA_SQL)
-            # 平滑迁移已有数据库：若缺少 emotion 列则补上
+            # 平滑迁移已有数据库：若缺少 emotion / link_card 列则补上
             cur = await db.execute("PRAGMA table_info(messages)")
             cols = {row[1] for row in await cur.fetchall()}
             if "emotion" not in cols:
                 await db.execute("ALTER TABLE messages ADD COLUMN emotion TEXT NOT NULL DEFAULT ''")
+            if "link_card" not in cols:
+                await db.execute("ALTER TABLE messages ADD COLUMN link_card TEXT NOT NULL DEFAULT ''")
             try:
                 await db.executescript(FTS_TRIGRAM_SQL)
                 self.fts_enabled = True

@@ -40,6 +40,12 @@ class Settings(BaseSettings):
     proactive_cooldown_minutes: int = 240
     recent_chat_cooldown_minutes: int = 60
 
+    # 自主冲浪引擎 (B站)
+    bilibili_cookie: str = ""
+    surf_engine_enabled: bool = True
+    surf_interval_min_minutes: int = 180
+    surf_interval_max_minutes: int = 360
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "soulcast.db"

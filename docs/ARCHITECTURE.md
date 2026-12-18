@@ -38,8 +38,8 @@ flowchart LR
 | `backend/core/prompt_builder.py` | 动态拼装 System Prompt（人设 + 情绪张力 + 实时时空/天气 + 用户作息提示 + 今日生活 + 相关记忆 + `hard_rules` + `corrections` + 情绪标签要求）与历史上下文；解析 `||` 多气泡与 `[emotion]` 标签 |
 | `backend/core/chat_service.py` | 编排用户对话：落库 → 拉取上下文 → LLM 回复 → 拆气泡逐条落库并推送 → 后台 `asyncio.create_task` 异步合成 TTS 并推送 `audio_ready` / `audio_failed` |
 | `backend/core/proactive.py` | 统一主动消息出口（供 `LifeEngine` 及未来冲浪引擎共用）：校验静默时段、主动冷却与近期聊天冷却 → 落库 + WS 推送 + 异步 TTS + 无活跃客户端时企业微信提醒 |
-| `backend/engines/` | `life_scheduler.py` 按角色独立在随机区间内调度下一次生活任务；`life_engine.py` 结合天气与用户作息生成连贯生活日志并低概率触发主动搭话；`memory_engine.py` 每日 `23:55` 提炼当天对话摘要存入 `memories` |
-| `backend/adapters/` | 外部服务隔离层：`llm.py`、`tts_gptsovits.py`、`weather.py`、`notify.py` |
+| `backend/engines/` | `life_scheduler.py` 按角色独立随机调度生活任务；`life_engine.py` 结合天气、用户作息与近期 B 站见闻生成生活日志；`surf_scheduler.py` 按角色独立随机调度 B 站冲浪；`surf_engine.py` 拉取主号投稿/合集回放/动态及自搜切片并提炼见闻与主动分享；`memory_engine.py` 每日 `23:55` 提炼当天对话摘要存入 `memories` |
+| `backend/adapters/` | 外部服务隔离层：`llm.py`、`tts_gptsovits.py`、`weather.py`、`notify.py`、`bilibili.py`（WBI 签名、Netscape `cookies.txt` 解析与 L1/L2/L3 三级内容提炼漏斗） |
 | `backend/db/` | `database.py` 负责 SQLite WAL 初始化、FTS5 `trigram` 虚表与幂等列迁移；`repository.py` 封装全部 CRUD 与记忆检索 |
 | `frontend/src/` | Vue 3 仿微信 PWA 界面：响应式桌面左侧联系人侧边栏（`ContactSidebar.vue`）与移动端自适应抽屉、网页端设置中心（`SettingsModal.vue`，含全局设置/用户作息/角色 YAML 在线编辑）、Service Worker（`sw.js`）与多尺寸 PWA 图标、时间分割线、多气泡连发、语音条重试、`useAudioPlayer.ts` 顺序自动播放队列、今日动态抽屉 |
 
@@ -47,8 +47,9 @@ flowchart LR
 
 数据库位于 `data/soulcast.db`，所有业务表均按 `character_id` 严格隔离：
 
-- **`messages`**：聊天记录（`id`, `character_id`, `role`, `content`, `group_id`, `source`, `emotion`, `audio_path`, `audio_status`, `created_at`）。
+- **`messages`**：聊天记录（`id`, `character_id`, `role`, `content`, `group_id`, `source`, `emotion`, `link_card`, `audio_path`, `audio_status`, `created_at`）。
 - **`life_logs`**：每日生活轨迹（`id`, `character_id`, `log_date`, `time_label`, `mood`, `activity`, `content`, `weather_snapshot`, `created_at`）。
+- **`surf_items`**：角色近期 B 站冲浪与回放见闻（`id`, `character_id`, `source_type`, `item_key`, `title`, `url`, `author`, `summary`, `shared`, `created_at`，按 `(character_id, item_key)` 唯一去重）。
 - **`memories`** + **`memories_fts`**：长期记忆摘要与 FTS5 `trigram` 全文索引（不支持 trigram 时自动降级为 `LIKE`）。
 - **`app_state`**：轻量 KV 状态表（存储 `tts_enabled`、`last_proactive_at:<character_id>` 等）。
 

@@ -1,3 +1,10 @@
+export interface LinkCardData {
+  title: string
+  url: string
+  author: string
+  tag: string
+}
+
 export interface MessageItem {
   id: number
   character_id: string
@@ -6,8 +13,22 @@ export interface MessageItem {
   group_id: string
   source: 'chat' | 'proactive_life' | 'proactive_surf'
   emotion?: string
+  link_card?: LinkCardData | null
   audio_url: string | null
   audio_status: 'none' | 'pending' | 'ready' | 'failed'
+  created_at: string
+}
+
+export interface SurfItemData {
+  id: number
+  character_id: string
+  source_type: 'self_video' | 'self_replay' | 'self_dynamic' | 'self_search'
+  item_key: string
+  title: string
+  url: string
+  author: string
+  summary: string
+  shared: boolean
   created_at: string
 }
 
@@ -75,7 +96,13 @@ export interface GlobalSettingsData {
   proactive_cooldown_minutes: number
   recent_chat_cooldown_minutes: number
   user_schedule: UserScheduleData
+  has_bilibili_cookie: boolean
+  bilibili_cookie_masked: string
+  surf_engine_enabled: boolean
+  surf_interval_min_minutes: number
+  surf_interval_max_minutes: number
   next_life_runs: Record<string, string>
+  next_surf_runs: Record<string, string>
 }
 
 export interface CharacterConfigPayload {
@@ -111,12 +138,21 @@ export interface CharacterConfigPayload {
       emotions: Record<string, string>
       extra_params: Record<string, any>
     }
+    surfing_interests: {
+      enabled: boolean
+      bilibili_uid: string
+      replay_uids: string[]
+      self_search_keywords: string[]
+      like: string[]
+      dislike: string[]
+      share_style: string
+    }
     corrections: string[]
   }
   raw_yaml: string
 }
 
 export interface WSEvent {
-  type: 'message' | 'typing' | 'audio_pending' | 'audio_ready' | 'audio_failed' | 'life_log' | 'tts_toggled' | 'error' | 'pong'
+  type: 'message' | 'typing' | 'audio_pending' | 'audio_ready' | 'audio_failed' | 'life_log' | 'surf_item' | 'tts_toggled' | 'error' | 'pong'
   data?: any
 }
