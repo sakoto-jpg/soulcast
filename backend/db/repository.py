@@ -65,6 +65,10 @@ def _row_to_surf_item(row: aiosqlite.Row) -> SurfItemOut:
         memory_status=(
             row["memory_status"] if "memory_status" in keys and row["memory_status"] else "completed"
         ),
+        raw_text=row["raw_text"] if "raw_text" in keys and row["raw_text"] else "",
+        retry_count=int(row["retry_count"]) if "retry_count" in keys and row["retry_count"] is not None else 0,
+        last_attempt_at=row["last_attempt_at"] if "last_attempt_at" in keys and row["last_attempt_at"] else "",
+        next_retry_at=row["next_retry_at"] if "next_retry_at" in keys and row["next_retry_at"] else "",
         summary=row["summary"],
         shared=bool(row["shared"]),
         created_at=row["created_at"],
@@ -665,18 +669,18 @@ class Repository:
                     """
                     UPDATE memories
                     SET status = 'superseded',
-                        valid_to = CASE WHEN valid_to = '' THEN ? ELSE valid_to END,
+                        valid_to = CASE WHEN valid_to = '' AND ? != '' THEN ? ELSE valid_to END,
                         updated_at = ?
                     WHERE id = ? AND character_id = ? AND status = 'active'
                     """,
-                    (created_at, created_at, old_memory_id, character_id),
+                    (valid_from, valid_from, created_at, old_memory_id, character_id),
                 )
                 if upd_cur.rowcount != 1:
                     raise ValueError(
                         f"Concurrent supersede conflict on memory {old_memory_id}"
                     )
 
-                eff_valid_from = valid_from or created_at
+                eff_valid_from = valid_from
                 cursor = await conn.execute(
                     """
                     INSERT INTO memories (
@@ -729,6 +733,146 @@ class Repository:
                         meta_json,
                         created_at,
                     ),
+                )
+                await conn.execute("COMMIT")
+            except Exception:
+                await conn.execute("ROLLBACK")
+                raise
+
+            cur2 = await conn.execute(
+                """
+                SELECT m.*, (SELECT COUNT(*) FROM memory_sources ms WHERE ms.memory_id = m.id) AS source_count
+                FROM memories m WHERE m.id = ?
+                """,
+                (new_id,),
+            )
+            new_row = await cur2.fetchone()
+            return _row_to_memory(new_row)
+
+    async def create_disputed_pair_atomic(
+        self,
+        character_id: str,
+        existing_memory_id: int,
+        *,
+        mem_type: str,
+        content: str,
+        created_at: str,
+        scope: str,
+        event_at: str = "",
+        valid_from: str = "",
+        valid_to: str = "",
+        observed_at: str = "",
+        source_type: str = "legacy",
+        source_ref: str = "",
+        attribution: str = "unknown",
+        evidence_level: str = "inference",
+        confidence: float = 0.6,
+        importance: float = 0.5,
+        metadata: dict | None = None,
+        reason: str = "",
+    ) -> MemoryOut:
+        """在单个 BEGIN IMMEDIATE 事务内原子完成：校验旧记录归属、写入 disputed 新记录及其来源、双向记录 conflict_with。"""
+        async with aiosqlite.connect(self.db.db_path, isolation_level=None) as conn:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = await conn.execute(
+                    "SELECT id, status, metadata_json FROM memories WHERE id = ? AND character_id = ?",
+                    (existing_memory_id, character_id),
+                )
+                old_row = await cur.fetchone()
+                if old_row is None:
+                    raise ValueError(
+                        f"Target memory {existing_memory_id} not found for character '{character_id}'"
+                    )
+                if old_row["status"] in ("deleted", "superseded"):
+                    raise ValueError(
+                        f"Target memory {existing_memory_id} cannot be disputed (status={old_row['status']})"
+                    )
+
+                new_meta = dict(metadata or {})
+                new_conflicts = list(new_meta.get("conflict_with") or [])
+                if existing_memory_id not in new_conflicts:
+                    new_conflicts.append(existing_memory_id)
+                new_meta["conflict_with"] = new_conflicts
+                if reason:
+                    new_meta["conflict_reason"] = reason[:200]
+                new_meta_json = json.dumps(new_meta, ensure_ascii=False)
+
+                cursor = await conn.execute(
+                    """
+                    INSERT INTO memories (
+                        character_id, scope, mem_type, content,
+                        event_at, valid_from, valid_to, observed_at,
+                        source_type, source_ref, attribution, evidence_level,
+                        confidence, importance, status, supersedes_id,
+                        metadata_json, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'disputed', NULL, ?, ?, ?)
+                    """,
+                    (
+                        character_id,
+                        scope,
+                        mem_type,
+                        content,
+                        event_at,
+                        valid_from,
+                        valid_to,
+                        observed_at or created_at,
+                        source_type,
+                        source_ref,
+                        attribution,
+                        evidence_level,
+                        float(confidence),
+                        float(importance),
+                        new_meta_json,
+                        created_at,
+                        created_at,
+                    ),
+                )
+                new_id = cursor.lastrowid
+
+                await conn.execute(
+                    """
+                    INSERT OR IGNORE INTO memory_sources (
+                        memory_id, character_id, source_type, source_ref,
+                        evidence_level, observed_at, snippet, metadata_json, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_id,
+                        character_id,
+                        source_type or "legacy",
+                        source_ref or "",
+                        evidence_level or "inference",
+                        observed_at or created_at,
+                        content[:300],
+                        new_meta_json,
+                        created_at,
+                    ),
+                )
+
+                try:
+                    old_meta = json.loads(old_row["metadata_json"] or "{}")
+                    if not isinstance(old_meta, dict):
+                        old_meta = {}
+                except Exception:
+                    old_meta = {}
+                old_conflicts = list(old_meta.get("conflict_with") or [])
+                if new_id not in old_conflicts:
+                    old_conflicts.append(new_id)
+                old_meta["conflict_with"] = old_conflicts
+                if reason:
+                    old_meta["conflict_reason"] = reason[:200]
+
+                await conn.execute(
+                    """
+                    UPDATE memories
+                    SET status = 'disputed', metadata_json = ?, updated_at = ?
+                    WHERE id = ? AND character_id = ?
+                    """,
+                    (json.dumps(old_meta, ensure_ascii=False), created_at, existing_memory_id, character_id),
                 )
                 await conn.execute("COMMIT")
             except Exception:
@@ -988,6 +1132,7 @@ class Repository:
         evidence_level: str = "",
         published_at: str = "",
         memory_status: str = "completed",
+        raw_text: str = "",
     ) -> SurfItemOut:
         async with self.db.connect() as conn:
             conn.row_factory = aiosqlite.Row
@@ -996,9 +1141,9 @@ class Repository:
                 INSERT OR IGNORE INTO surf_items (
                     character_id, source_type, item_key, title, url,
                     author, author_uid, source_account_role, evidence_level, published_at,
-                    memory_status, summary, shared, created_at
+                    memory_status, raw_text, summary, shared, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     character_id,
@@ -1012,6 +1157,7 @@ class Repository:
                     evidence_level,
                     published_at,
                     memory_status,
+                    (raw_text or "")[:2000],
                     summary,
                     1 if shared else 0,
                     created_at,
@@ -1055,16 +1201,57 @@ class Repository:
             row = await cur.fetchone()
             return _row_to_surf_item(row) if row else None
 
-    async def list_retryable_surf_items(self, character_id: str, limit: int = 2) -> list[SurfItemOut]:
+    async def record_surf_retry_failure(
+        self,
+        item_id: int,
+        attempt_at: str,
+        next_retry_at: str,
+        max_retries: int = 3,
+    ) -> SurfItemOut | None:
+        """记录一次重试失败：递增 retry_count，设置退避时间；达到最大重试次数后转入 exhausted。"""
+        async with self.db.connect() as conn:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute(
+                """
+                UPDATE surf_items
+                SET retry_count = retry_count + 1,
+                    last_attempt_at = ?,
+                    next_retry_at = CASE WHEN retry_count + 1 >= ? THEN '' ELSE ? END,
+                    memory_status = CASE WHEN retry_count + 1 >= ? THEN 'exhausted' ELSE 'failed' END
+                WHERE id = ?
+                """,
+                (attempt_at, max_retries, next_retry_at, max_retries, item_id),
+            )
+            await conn.commit()
+            cur = await conn.execute("SELECT * FROM surf_items WHERE id = ?", (item_id,))
+            row = await cur.fetchone()
+            return _row_to_surf_item(row) if row else None
+
+    async def list_retryable_surf_items(
+        self,
+        character_id: str,
+        limit: int = 2,
+        now_iso: str | None = None,
+        max_retries: int = 3,
+    ) -> list[SurfItemOut]:
+        """公平调度可重试的冲浪记录：过滤退避期与超限项，优先处理重试次数少且等待最久的记录，防止队列饥饿。"""
+        ts = now_iso or datetime.now(timezone.utc).isoformat()
         async with self.db.connect() as conn:
             conn.row_factory = aiosqlite.Row
             cur = await conn.execute(
                 """
                 SELECT * FROM surf_items
-                WHERE character_id = ? AND memory_status IN ('failed', 'pending')
-                ORDER BY id DESC LIMIT ?
+                WHERE character_id = ?
+                  AND memory_status IN ('failed', 'pending')
+                  AND retry_count < ?
+                  AND (next_retry_at = '' OR next_retry_at <= ?)
+                ORDER BY retry_count ASC,
+                         CASE WHEN last_attempt_at = '' THEN 0 ELSE 1 END ASC,
+                         last_attempt_at ASC,
+                         id ASC
+                LIMIT ?
                 """,
-                (character_id, limit),
+                (character_id, max_retries, ts, limit),
             )
             rows = await cur.fetchall()
             return [_row_to_surf_item(r) for r in rows]

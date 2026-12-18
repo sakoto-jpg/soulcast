@@ -83,6 +83,10 @@ CREATE TABLE IF NOT EXISTS surf_items (
     evidence_level TEXT NOT NULL DEFAULT '',
     published_at TEXT NOT NULL DEFAULT '',
     memory_status TEXT NOT NULL DEFAULT 'completed',
+    raw_text TEXT NOT NULL DEFAULT '',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    last_attempt_at TEXT NOT NULL DEFAULT '',
+    next_retry_at TEXT NOT NULL DEFAULT '',
     summary TEXT NOT NULL,
     shared INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -185,6 +189,10 @@ class Database:
                 ("evidence_level", "TEXT NOT NULL DEFAULT ''"),
                 ("published_at", "TEXT NOT NULL DEFAULT ''"),
                 ("memory_status", "TEXT NOT NULL DEFAULT 'completed'"),
+                ("raw_text", "TEXT NOT NULL DEFAULT ''"),
+                ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_attempt_at", "TEXT NOT NULL DEFAULT ''"),
+                ("next_retry_at", "TEXT NOT NULL DEFAULT ''"),
             ]
             for col_name, col_def in surf_migrations:
                 if col_name not in surf_cols:

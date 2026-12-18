@@ -254,8 +254,9 @@ class MemoryManager:
                                 decision.action = "conflict"
 
                         if decision.action == "conflict" and target is not None:
-                            new_mem = await self.repo.add_memory(
+                            new_mem = await self.repo.create_disputed_pair_atomic(
                                 character_id=character_id,
+                                existing_memory_id=target.id,
                                 mem_type=reviewed.mem_type,
                                 content=reviewed.content,
                                 created_at=ts,
@@ -270,22 +271,14 @@ class MemoryManager:
                                 evidence_level=reviewed.evidence_level,
                                 confidence=reviewed.confidence,
                                 importance=reviewed.importance,
-                                status="disputed",
                                 metadata=reviewed.metadata,
-                                updated_at=ts,
-                            )
-                            await self.repo.mark_memories_disputed(
-                                character_id=character_id,
-                                memory_a_id=target.id,
-                                memory_b_id=new_mem.id,
                                 reason=decision.reason,
-                                updated_at=ts,
                             )
                             report.saved.append(new_mem)
                             report.disputed += 1
                             continue
 
-                # 3. 默认独立入库（distinct）
+                # 3. 默认独立入库（distinct）：未知 valid_from 保持空值，绝不用入库时间冒充事实开始时间
                 mem = await self.repo.add_memory(
                     character_id=character_id,
                     mem_type=reviewed.mem_type,
@@ -293,7 +286,7 @@ class MemoryManager:
                     created_at=ts,
                     scope=reviewed.scope,
                     event_at=reviewed.event_at,
-                    valid_from=reviewed.valid_from or ts,
+                    valid_from=reviewed.valid_from,
                     valid_to=reviewed.valid_to,
                     observed_at=reviewed.observed_at or ts,
                     source_type=reviewed.source_type,
@@ -355,6 +348,12 @@ class MemoryManager:
         reviewed = self.review_candidate(new_candidate)
         if reviewed is None:
             return None
+        # 仅当显式给出 valid_from/event_at 或来自实时聊天明确转变时才记录 valid_from，未知历史时间保持留空
+        eff_valid_from = (
+            reviewed.valid_from
+            or reviewed.event_at
+            or (ts if reviewed.source_type == "chat" else "")
+        )
         return await self.repo.supersede_memory_atomic(
             character_id=character_id,
             old_memory_id=old_memory_id,
@@ -363,7 +362,7 @@ class MemoryManager:
             created_at=ts,
             scope=reviewed.scope,
             event_at=reviewed.event_at,
-            valid_from=reviewed.valid_from,
+            valid_from=eff_valid_from,
             valid_to=reviewed.valid_to,
             observed_at=reviewed.observed_at or ts,
             source_type=reviewed.source_type,
