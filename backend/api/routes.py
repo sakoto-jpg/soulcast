@@ -1,8 +1,11 @@
+from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
-from typing import Any
+import re
+from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 import yaml
 from backend.adapters.bilibili import BilibiliAdapter
 from backend.core.prompt_builder import get_now
@@ -16,8 +19,11 @@ from backend.schemas.models import (
     CharacterStatusOut,
     CharacterSummaryOut,
     LifeLogOut,
+    MemoryCandidate,
     MemoryOut,
+    MemoryScope,
     MemorySourceOut,
+    MemoryType,
     MessageOut,
     SurfItemOut,
 )
@@ -59,6 +65,32 @@ class CharacterConfigUpdateIn(BaseModel):
     daily_routine: str | None = None
     relationship: str | None = None
     user_nickname: str | None = None
+
+
+class CreateMemoryIn(BaseModel):
+    character_id: str | None = None
+    scope: MemoryScope = "user"
+    mem_type: MemoryType = "fact"
+    content: str
+    importance: float = Field(default=0.75, ge=0.0, le=1.0)
+    event_at: str = ""
+
+
+class UpdateMemoryIn(BaseModel):
+    character_id: str | None = None
+    content: str | None = None
+    scope: MemoryScope | None = None
+    mem_type: MemoryType | None = None
+    importance: float | None = Field(default=None, ge=0.0, le=1.0)
+    event_at: str | None = None
+    valid_to: str | None = None
+    status: Literal["active", "archived"] | None = None
+    as_supersede: bool = False
+
+
+class ResolveMemoryIn(BaseModel):
+    character_id: str | None = None
+    resolution: Literal["keep_this", "keep_both"]
 
 
 @router.get("/health")
@@ -173,10 +205,155 @@ async def list_memories(
     character_id: str | None = None,
     scope: str | None = None,
     status: str | None = "active",
-    limit: int = Query(default=20, ge=1, le=100),
+    q: str | None = None,
+    limit: int = Query(default=20, ge=1, le=200),
 ) -> list[MemoryOut]:
     cid = character_id or request.app.state.settings.default_character_id
-    return await request.app.state.repo.list_memories(cid, limit=limit, scope=scope, status=status)
+    return await request.app.state.repo.list_memories(cid, limit=limit, scope=scope, status=status, query=q)
+
+
+@router.post("/memories", response_model=MemoryOut)
+async def create_memory(request: Request, body: CreateMemoryIn) -> MemoryOut:
+    cid = body.character_id or request.app.state.settings.default_character_id
+    content = body.content.strip()
+    if len(content) < 2:
+        raise HTTPException(status_code=400, detail="记忆内容过短")
+    ts = datetime.now(timezone.utc).isoformat()
+    # 对相同主体+规范化文本生成稳定 source_ref，避免重复点击保存被当成多份独立证据虚增置信度
+    norm_key = re.sub(r"[\s，。！？!?,.;；：:\"'“”‘’]+", "", content).lower()
+    stable_hash = hashlib.sha1(f"{body.scope}:{norm_key}".encode("utf-8")).hexdigest()[:12]
+    attribution = {
+        "self": "character_self",
+        "user": "user",
+        "shared": "user",
+        "external_perception": "audience",
+    }.get(body.scope, "user")
+    cand = MemoryCandidate(
+        scope=body.scope,
+        mem_type=body.mem_type,
+        content=content,
+        event_at=body.event_at.strip(),
+        observed_at=ts,
+        source_type="manual",
+        source_ref=f"manual:{body.scope}:{stable_hash}",
+        attribution=attribution,
+        evidence_level="direct_statement",
+        confidence=0.95,
+        importance=body.importance,
+    )
+    mm = request.app.state.memory_manager
+    report = await mm.ingest_candidates_with_report(cid, [cand], now_iso=ts)
+    if report.saved:
+        return report.saved[0]
+    if report.merged_memories:
+        return report.merged_memories[0]
+    raise HTTPException(status_code=400, detail="记忆未能写入，请检查内容是否有效")
+
+
+@router.patch("/memories/{memory_id}", response_model=MemoryOut)
+async def update_memory(
+    request: Request,
+    memory_id: int,
+    body: UpdateMemoryIn,
+) -> MemoryOut:
+    cid = body.character_id or request.app.state.settings.default_character_id
+    repo = request.app.state.repo
+    existing = await repo.get_memory(cid, memory_id)
+    if existing is None or existing.status == "deleted":
+        raise HTTPException(status_code=404, detail="Memory not found")
+
+    if existing.status not in ("active", "archived"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"当前状态（{existing.status}）不允许直接编辑或恢复，请使用冲突裁决或查看历史版本",
+        )
+
+    ts = datetime.now(timezone.utc).isoformat()
+    if body.as_supersede:
+        new_content = (body.content if body.content is not None else existing.content).strip()
+        if len(new_content) < 2:
+            raise HTTPException(status_code=400, detail="修正后的记忆内容过短")
+        if existing.status != "active":
+            raise HTTPException(status_code=400, detail="仅支持对生效中（active）的记忆创建修正版本")
+        new_scope = body.scope or existing.scope
+        cand = MemoryCandidate(
+            scope=new_scope,
+            mem_type=body.mem_type or existing.mem_type,
+            content=new_content,
+            event_at=body.event_at.strip() if body.event_at is not None else existing.event_at,
+            valid_from=ts,
+            observed_at=ts,
+            source_type="manual",
+            source_ref=f"manual:edit:{memory_id}:{ts}",
+            attribution=existing.attribution if new_scope == existing.scope else (
+                "character_self" if new_scope == "self" else "user"
+            ),
+            evidence_level="direct_statement",
+            confidence=0.95,
+            importance=body.importance if body.importance is not None else existing.importance,
+        )
+        try:
+            updated = await request.app.state.memory_manager.supersede(cid, memory_id, cand, now_iso=ts)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=400, detail="修正版本创建失败")
+        return updated
+
+    if body.content is not None and len(body.content.strip()) < 2:
+        raise HTTPException(status_code=400, detail="记忆内容过短")
+    try:
+        updated = await repo.update_memory(
+            cid,
+            memory_id,
+            content=body.content,
+            scope=body.scope,
+            mem_type=body.mem_type,
+            importance=body.importance,
+            event_at=body.event_at,
+            valid_to=body.valid_to,
+            status=body.status,
+            updated_at=ts,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return updated
+
+
+@router.post("/memories/{memory_id}/resolve", response_model=MemoryOut)
+async def resolve_memory(
+    request: Request,
+    memory_id: int,
+    body: ResolveMemoryIn,
+) -> MemoryOut:
+    cid = body.character_id or request.app.state.settings.default_character_id
+    ts = datetime.now(timezone.utc).isoformat()
+    try:
+        resolved = await request.app.state.repo.resolve_disputed_memory_atomic(
+            cid, memory_id, body.resolution, updated_at=ts
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if resolved is None:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return resolved
+
+
+@router.delete("/memories/{memory_id}")
+async def delete_memory(
+    request: Request,
+    memory_id: int,
+    character_id: str | None = None,
+    hard: bool = False,
+) -> dict[str, Any]:
+    cid = character_id or request.app.state.settings.default_character_id
+    ts = datetime.now(timezone.utc).isoformat()
+    ok = await request.app.state.repo.delete_memory(cid, memory_id, hard=hard, updated_at=ts)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return {"deleted": True, "hard": hard, "id": memory_id}
 
 
 @router.get("/memories/{memory_id}/sources", response_model=list[MemorySourceOut])

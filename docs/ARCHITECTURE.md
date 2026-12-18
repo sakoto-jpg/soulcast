@@ -43,7 +43,7 @@ flowchart LR
 | `backend/engines/` | `life_scheduler.py` 按角色独立随机调度生活任务；`life_engine.py` 结合天气、用户作息与近期 B 站见闻生成生活日志；`surf_scheduler.py` 按角色独立随机调度 B 站冲浪；`surf_engine.py` 拉取主号投稿/合集回放/动态及自搜切片并提炼见闻与主动分享；`memory_engine.py` 每日 `23:55` 提炼当天对话摘要存入 `memories` |
 | `backend/adapters/` | 外部服务隔离层：`llm.py`、`tts_gptsovits.py`、`weather.py`、`notify.py`、`bilibili.py`（WBI 签名、Netscape `cookies.txt` 解析与 L1/L2/L3 三级内容提炼漏斗） |
 | `backend/db/` | `database.py` 负责 SQLite WAL 初始化、FTS5 `trigram` 虚表与幂等列迁移；`repository.py` 封装全部 CRUD 与记忆检索 |
-| `frontend/src/` | Vue 3 仿微信 PWA 界面：响应式桌面左侧联系人侧边栏（`ContactSidebar.vue`）与移动端自适应抽屉、网页端设置中心（`SettingsModal.vue`，含全局设置/用户作息/角色 YAML 在线编辑）、Service Worker（`sw.js`）与多尺寸 PWA 图标、时间分割线、多气泡连发、语音条重试、`useAudioPlayer.ts` 顺序自动播放队列、今日动态抽屉 |
+| `frontend/src/` | Vue 3 仿微信 PWA 界面：响应式桌面左侧联系人侧边栏（`ContactSidebar.vue`）与移动端自适应抽屉、网页端设置中心（`SettingsModal.vue`，含全局设置/用户作息/角色 YAML 在线编辑）、右侧动态与记忆治理抽屉（`LifeDrawer.vue` + `MemoryPanel.vue`，支持生活碎片、B 站冲浪及长期记忆查看/来源追溯/冲突裁决/手动纠偏）、Service Worker（`sw.js`）与多尺寸 PWA 图标、时间分割线、多气泡连发、语音条重试、`useAudioPlayer.ts` 顺序自动播放队列 |
 
 ## 3. 核心数据模型（SQLite）
 

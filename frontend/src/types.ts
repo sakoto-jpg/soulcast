@@ -44,6 +44,54 @@ export interface LifeLogItem {
   created_at: string
 }
 
+export type MemoryScope = 'self' | 'user' | 'shared' | 'external_perception' | 'unknown'
+export type MemoryType = 'episode' | 'fact' | 'preference' | 'relationship' | 'observation' | 'daily_summary'
+export type MemoryStatus = 'active' | 'superseded' | 'disputed' | 'archived' | 'deleted'
+export type EvidenceLevel =
+  | 'direct_statement'
+  | 'subtitle'
+  | 'official_summary'
+  | 'metadata'
+  | 'audience_comment'
+  | 'inference'
+
+export interface MemorySourceItem {
+  id: number
+  memory_id: number
+  character_id: string
+  source_type: string
+  source_ref: string
+  evidence_level: EvidenceLevel
+  observed_at: string
+  snippet: string
+  metadata: Record<string, any>
+  created_at: string
+}
+
+export interface MemoryItem {
+  id: number
+  character_id: string
+  scope: MemoryScope
+  mem_type: MemoryType
+  content: string
+  event_at: string
+  valid_from: string
+  valid_to: string
+  observed_at: string
+  source_type: string
+  source_ref: string
+  attribution: string
+  evidence_level: EvidenceLevel
+  confidence: number
+  importance: number
+  status: MemoryStatus
+  supersedes_id: number | null
+  source_count: number
+  metadata: Record<string, any>
+  created_at: string
+  updated_at: string
+}
+
 export interface CharacterSummary {
   id: string
   name: string
