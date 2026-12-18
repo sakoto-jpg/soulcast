@@ -28,5 +28,8 @@
 ### Phase 2：交互体验与记忆增强（按需推进）
 - [ ] **历史消息上拉分页加载**：前端对接后端已有的 `GET /api/messages?before_id=...`
 - [ ] **角色级语音与草稿体验优化**：详见 [docs/TECHNICAL_DEBT.md](TECHNICAL_DEBT.md)
-- [ ] **长期记忆语义增强**：评估在 FTS5 之外是否引入轻量 Embedding 检索或显式“重要事实提取”
+- [ ] **Memory & Identity System（多主体长期记忆基础架构）**：将现有每日摘要与冲浪见闻演进为带主体（self / user / shared / external_perception）、事件时间、来源引用、证据等级和状态关系的结构化记忆；以 B 站自有回放/投稿作为 Self Memory 的首个外部输入源；支持分主体召回与 Prompt 上下文组装。实施规格见 [MEMORY_ARCHITECTURE.md](MEMORY_ARCHITECTURE.md)
+- [ ] **记忆管理界面与手动纠偏**：详见 [docs/BACKLOG.md](BACKLOG.md) BL-003
+- [ ] **纵向自我认知与自我变化回顾**：待基础记忆和时间线成熟后再推进，详见 [docs/BACKLOG.md](BACKLOG.md) BL-008
+- [ ] **语义检索增强**：评估在 FTS5 之外是否确有必要引入轻量 Embedding 检索；不把独立向量数据库作为第一阶段前置条件
 - [x] **兰音（`Reine`）多参考音频情绪路由接入**：支持 `refs/refs.json` 单情绪多参考音频随机抽样与 `whisper` 专属推理参数覆盖
