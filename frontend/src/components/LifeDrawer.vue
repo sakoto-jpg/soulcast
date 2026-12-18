@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import type { LifeLogItem, SurfItemData } from '../types'
+import MemoryPanel from './MemoryPanel.vue'
 
 defineProps<{
   open: boolean
@@ -8,6 +9,7 @@ defineProps<{
   surfItems: SurfItemData[]
   triggering: boolean
   triggeringSurf: boolean
+  characterId: string
   characterName: string
 }>()
 
@@ -17,7 +19,8 @@ const emit = defineEmits<{
   triggerSurf: [forceShare: boolean]
 }>()
 
-const activeTab = ref<'life' | 'surf'>('life')
+const activeTab = ref<'life' | 'surf' | 'memory'>('life')
+const disputedCount = ref(0)
 
 const sourceLabelMap: Record<string, string> = {
   self_replay: '直播回放',
@@ -32,7 +35,7 @@ const sourceLabelMap: Record<string, string> = {
     <div v-if="open" class="fixed inset-0 z-50 flex justify-end">
       <div class="fixed inset-0 bg-black/30 backdrop-blur-[1px]" @click="emit('close')" />
 
-      <aside class="relative w-full max-w-sm bg-white h-full shadow-2xl flex flex-col z-10">
+      <aside class="relative w-full max-w-md bg-white h-full shadow-2xl flex flex-col z-10">
         <div class="safe-top border-b border-neutral-100 shrink-0">
           <div class="flex items-center justify-between px-4 pt-3.5 pb-2.5">
             <div>
@@ -64,6 +67,21 @@ const sourceLabelMap: Record<string, string> = {
             >
               B站冲浪 ({{ surfItems.length }})
             </button>
+            <button
+              type="button"
+              @click="activeTab = 'memory'"
+              class="px-3 py-1 rounded-lg text-xs font-medium transition flex items-center gap-1"
+              :class="activeTab === 'memory' ? 'bg-indigo-600 text-white' : 'bg-neutral-100 text-neutral-600'"
+            >
+              <span>长期记忆</span>
+              <span
+                v-if="disputedCount > 0"
+                class="px-1.5 py-0.2 rounded-full text-[10px] font-semibold"
+                :class="activeTab === 'memory' ? 'bg-amber-300 text-amber-950' : 'bg-amber-500 text-white'"
+              >
+                {{ disputedCount }}
+              </span>
+            </button>
           </div>
         </div>
 
@@ -93,7 +111,7 @@ const sourceLabelMap: Record<string, string> = {
         </div>
 
         <!-- Tab 2: B 站冲浪见闻 -->
-        <div v-else class="flex-1 overflow-y-auto p-4 space-y-3">
+        <div v-else-if="activeTab === 'surf'" class="flex-1 overflow-y-auto p-4 space-y-3">
           <div v-if="surfItems.length === 0" class="text-center py-12 text-neutral-400 text-sm">
             最近还没有 B 站冲浪见闻<br />
             <span class="text-xs">在设置中粘贴 B 站 Cookie 后，可点击下方按钮立刻冲浪</span>
@@ -124,7 +142,16 @@ const sourceLabelMap: Record<string, string> = {
           </div>
         </div>
 
-        <div class="safe-bottom border-t border-neutral-100 bg-neutral-50/70 shrink-0">
+        <!-- Tab 3: 长期记忆治理 -->
+        <MemoryPanel
+          v-else
+          :character-id="characterId"
+          :character-name="characterName"
+          :active="open && activeTab === 'memory'"
+          @disputed-count="disputedCount = $event"
+        />
+
+        <div v-if="activeTab !== 'memory'" class="safe-bottom border-t border-neutral-100 bg-neutral-50/70 shrink-0">
           <div v-if="activeTab === 'life'" class="p-3 flex gap-2">
             <button
               type="button"

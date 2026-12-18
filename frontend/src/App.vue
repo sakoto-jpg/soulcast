@@ -452,6 +452,7 @@ onUnmounted(() => {
       :surf-items="surfItems"
       :triggering="triggeringLife"
       :triggering-surf="triggeringSurf"
+      :character-id="activeCharacterId || status?.id || 'tiandou'"
       :character-name="status?.name || '她'"
       @close="drawerOpen = false"
       @trigger-life="handleTriggerLife"

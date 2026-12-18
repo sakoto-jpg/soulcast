@@ -624,6 +624,220 @@ class Repository:
             row = await cur.fetchone()
             return _row_to_memory(row) if row else None
 
+    async def get_memory(self, character_id: str, memory_id: int) -> MemoryOut | None:
+        async with self.db.connect() as conn:
+            conn.row_factory = aiosqlite.Row
+            cur = await conn.execute(
+                """
+                SELECT m.*, (SELECT COUNT(*) FROM memory_sources ms WHERE ms.memory_id = m.id) AS source_count
+                FROM memories m WHERE m.id = ? AND m.character_id = ?
+                """,
+                (memory_id, character_id),
+            )
+            row = await cur.fetchone()
+            return _row_to_memory(row) if row else None
+
+    async def update_memory(
+        self,
+        character_id: str,
+        memory_id: int,
+        *,
+        content: str | None = None,
+        scope: str | None = None,
+        mem_type: str | None = None,
+        importance: float | None = None,
+        event_at: str | None = None,
+        valid_to: str | None = None,
+        status: str | None = None,
+        updated_at: str,
+    ) -> MemoryOut | None:
+        sets: list[str] = ["updated_at = ?"]
+        params: list = [updated_at]
+        if content is not None:
+            sets.append("content = ?")
+            params.append(content.strip())
+        if scope is not None:
+            sets.append("scope = ?")
+            params.append(scope)
+        if mem_type is not None:
+            sets.append("mem_type = ?")
+            params.append(mem_type)
+        if importance is not None:
+            sets.append("importance = ?")
+            params.append(max(0.0, min(1.0, float(importance))))
+        if event_at is not None:
+            sets.append("event_at = ?")
+            params.append(event_at.strip())
+        if valid_to is not None:
+            sets.append("valid_to = ?")
+            params.append(valid_to.strip())
+        if status is not None:
+            sets.append("status = ?")
+            params.append(status)
+
+        params.extend([memory_id, character_id])
+        async with self.db.connect() as conn:
+            conn.row_factory = aiosqlite.Row
+            cur = await conn.execute(
+                f"UPDATE memories SET {', '.join(sets)} WHERE id = ? AND character_id = ?",
+                params,
+            )
+            if cur.rowcount == 0:
+                return None
+            await conn.commit()
+            cur2 = await conn.execute(
+                """
+                SELECT m.*, (SELECT COUNT(*) FROM memory_sources ms WHERE ms.memory_id = m.id) AS source_count
+                FROM memories m WHERE m.id = ? AND m.character_id = ?
+                """,
+                (memory_id, character_id),
+            )
+            row = await cur2.fetchone()
+            return _row_to_memory(row) if row else None
+
+    async def resolve_disputed_memory_atomic(
+        self,
+        character_id: str,
+        memory_id: int,
+        resolution: str,
+        updated_at: str,
+    ) -> MemoryOut | None:
+        """在单个 BEGIN IMMEDIATE 事务内原子裁决 disputed 冲突：keep_this 或 keep_both。"""
+        if resolution not in ("keep_this", "keep_both"):
+            raise ValueError(f"Unsupported resolution: {resolution}")
+
+        async with aiosqlite.connect(self.db.db_path, isolation_level=None) as conn:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = await conn.execute(
+                    "SELECT id, status, metadata_json FROM memories WHERE id = ? AND character_id = ?",
+                    (memory_id, character_id),
+                )
+                row = await cur.fetchone()
+                if row is None:
+                    await conn.execute("ROLLBACK")
+                    return None
+                if row["status"] == "deleted":
+                    raise ValueError(f"Memory {memory_id} is deleted")
+
+                try:
+                    meta = json.loads(row["metadata_json"] or "{}")
+                    if not isinstance(meta, dict):
+                        meta = {}
+                except Exception:
+                    meta = {}
+                peer_ids = [int(pid) for pid in (meta.get("conflict_with") or []) if str(pid).isdigit()]
+                meta.pop("conflict_with", None)
+                meta.pop("conflict_reason", None)
+                meta["resolved_at"] = updated_at
+                meta["resolution"] = resolution
+
+                await conn.execute(
+                    """
+                    UPDATE memories
+                    SET status = 'active', metadata_json = ?, updated_at = ?
+                    WHERE id = ? AND character_id = ?
+                    """,
+                    (json.dumps(meta, ensure_ascii=False), updated_at, memory_id, character_id),
+                )
+
+                for pid in peer_ids:
+                    pcur = await conn.execute(
+                        "SELECT id, status, metadata_json FROM memories WHERE id = ? AND character_id = ?",
+                        (pid, character_id),
+                    )
+                    prow = await pcur.fetchone()
+                    if prow is None or prow["status"] == "deleted":
+                        continue
+                    try:
+                        pmeta = json.loads(prow["metadata_json"] or "{}")
+                        if not isinstance(pmeta, dict):
+                            pmeta = {}
+                    except Exception:
+                        pmeta = {}
+                    remaining = [x for x in (pmeta.get("conflict_with") or []) if x != memory_id]
+                    if remaining:
+                        pmeta["conflict_with"] = remaining
+                    else:
+                        pmeta.pop("conflict_with", None)
+                        pmeta.pop("conflict_reason", None)
+                    pmeta["resolved_at"] = updated_at
+
+                    if resolution == "keep_this":
+                        new_peer_status = "superseded" if prow["status"] == "disputed" else prow["status"]
+                    else:
+                        new_peer_status = "active" if (prow["status"] == "disputed" and not remaining) else prow["status"]
+
+                    await conn.execute(
+                        """
+                        UPDATE memories
+                        SET status = ?, metadata_json = ?, updated_at = ?
+                        WHERE id = ? AND character_id = ?
+                        """,
+                        (new_peer_status, json.dumps(pmeta, ensure_ascii=False), updated_at, pid, character_id),
+                    )
+
+                await conn.execute("COMMIT")
+            except Exception:
+                await conn.execute("ROLLBACK")
+                raise
+
+            cur2 = await conn.execute(
+                """
+                SELECT m.*, (SELECT COUNT(*) FROM memory_sources ms WHERE ms.memory_id = m.id) AS source_count
+                FROM memories m WHERE m.id = ? AND m.character_id = ?
+                """,
+                (memory_id, character_id),
+            )
+            out_row = await cur2.fetchone()
+            return _row_to_memory(out_row) if out_row else None
+
+    async def delete_memory(
+        self,
+        character_id: str,
+        memory_id: int,
+        hard: bool = False,
+        updated_at: str = "",
+    ) -> bool:
+        """删除单条记忆：默认软删（status='deleted'）；hard=True 时单事务物理清理 memories 与 memory_sources（触发 FTS5 同步删除）。"""
+        ts = updated_at or datetime.now(timezone.utc).isoformat()
+        if not hard:
+            async with self.db.connect() as conn:
+                cur = await conn.execute(
+                    """
+                    UPDATE memories SET status = 'deleted', updated_at = ?
+                    WHERE id = ? AND character_id = ? AND status != 'deleted'
+                    """,
+                    (ts, memory_id, character_id),
+                )
+                await conn.commit()
+                return cur.rowcount > 0
+
+        async with aiosqlite.connect(self.db.db_path, isolation_level=None) as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = await conn.execute(
+                    "SELECT id FROM memories WHERE id = ? AND character_id = ?",
+                    (memory_id, character_id),
+                )
+                if await cur.fetchone() is None:
+                    await conn.execute("ROLLBACK")
+                    return False
+                await conn.execute(
+                    "DELETE FROM memory_sources WHERE memory_id = ? AND character_id = ?",
+                    (memory_id, character_id),
+                )
+                await conn.execute(
+                    "DELETE FROM memories WHERE id = ? AND character_id = ?",
+                    (memory_id, character_id),
+                )
+                await conn.execute("COMMIT")
+                return True
+            except Exception:
+                await conn.execute("ROLLBACK")
+                raise
+
     async def supersede_memory_atomic(
         self,
         character_id: str,
@@ -1060,15 +1274,21 @@ class Repository:
         limit: int = 20,
         scope: str | None = None,
         status: str | None = "active",
+        query: str | None = None,
     ) -> list[MemoryOut]:
-        clauses = ["character_id = ?"]
+        clauses = ["m.character_id = ?"]
         params: list = [character_id]
         if scope:
-            clauses.append("scope = ?")
+            clauses.append("m.scope = ?")
             params.append(scope)
-        if status:
-            clauses.append("status = ?")
+        if status == "all":
+            clauses.append("m.status != 'deleted'")
+        elif status:
+            clauses.append("m.status = ?")
             params.append(status)
+        if query and query.strip():
+            clauses.append("m.content LIKE ?")
+            params.append(f"%{query.strip()}%")
         params.append(limit)
         where_sql = " AND ".join(clauses)
         async with self.db.connect() as conn:

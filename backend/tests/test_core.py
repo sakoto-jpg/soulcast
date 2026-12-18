@@ -1694,6 +1694,179 @@ async def test_m3_a_hardening_regressions(tmp_path: Path):
     assert "event_at=2025-05-01" in captured_prompts[0]
 
 
+@pytest.mark.asyncio
+async def test_m3_b_memory_governance_apis(tmp_path: Path):
+    """覆盖 M3-B：手动录入、原地/版本修正、单事务冲突裁决、软/硬删除与跨角色越权拦截。"""
+    from datetime import datetime, timezone
+    from fastapi.testclient import TestClient
+    from backend.config import Settings
+    from backend.main import create_app
+
+    custom = Settings(
+        data_dir=tmp_path / "m3b_data",
+        characters_dir=CHARACTERS_DIR,
+        llm_api_key="test-key",
+    )
+    custom.ensure_dirs()
+    app = create_app(custom_settings=custom, enable_scheduler=False)
+
+    with TestClient(app) as client:
+        # 1. 手动录入（source_type=manual, evidence_level=direct_statement）
+        create_resp = client.post(
+            "/api/memories",
+            json={
+                "character_id": "tiandou",
+                "scope": "user",
+                "mem_type": "preference",
+                "content": "对方平时喜欢喝无糖乌龙茶",
+                "importance": 0.85,
+                "event_at": "2026-12-18",
+            },
+        )
+        assert create_resp.status_code == 200
+        m1 = create_resp.json()
+        assert m1["source_type"] == "manual"
+        assert m1["evidence_level"] == "direct_statement"
+        assert m1["source_count"] == 1
+        assert m1["event_at"] == "2026-12-18"
+
+        # 2. 原地编辑（改正文与归档恢复）
+        patch_resp = client.patch(
+            f"/api/memories/{m1['id']}",
+            json={
+                "character_id": "tiandou",
+                "content": "对方平时喜欢喝冰的无糖乌龙茶",
+                "status": "archived",
+            },
+        )
+        assert patch_resp.status_code == 200
+        assert patch_resp.json()["status"] == "archived"
+        assert "冰的" in patch_resp.json()["content"]
+
+        # 恢复为 active
+        restore_resp = client.patch(
+            f"/api/memories/{m1['id']}",
+            json={"character_id": "tiandou", "status": "active"},
+        )
+        assert restore_resp.status_code == 200
+        assert restore_resp.json()["status"] == "active"
+
+        # 3. 版本修正（as_supersede=True）
+        sup_resp = client.patch(
+            f"/api/memories/{m1['id']}",
+            json={
+                "character_id": "tiandou",
+                "content": "对方最近改喝东方树叶茉莉花茶了",
+                "as_supersede": True,
+            },
+        )
+        assert sup_resp.status_code == 200
+        m2 = sup_resp.json()
+        assert m2["supersedes_id"] == m1["id"]
+        assert m2["status"] == "active"
+        sup_list = client.get("/api/memories", params={"character_id": "tiandou", "status": "superseded"}).json()
+        assert any(x["id"] == m1["id"] for x in sup_list)
+
+        # 4. 跨角色越权修改/裁决/删除必须返回 404，且原记录完好
+        assert (
+            client.patch(
+                f"/api/memories/{m2['id']}",
+                json={"character_id": "lanyin", "content": "跨角色篡改"},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                f"/api/memories/{m2['id']}/resolve",
+                json={"character_id": "lanyin", "resolution": "keep_this"},
+            ).status_code
+            == 404
+        )
+        assert client.delete(f"/api/memories/{m2['id']}", params={"character_id": "lanyin"}).status_code == 404
+
+        # 5. 单事务冲突裁决：keep_this 与 keep_both
+        ts = datetime.now(timezone.utc).isoformat()
+        repo = app.state.repo
+        c_old = await repo.add_memory(
+            character_id="tiandou",
+            mem_type="fact",
+            content="不吃香菜",
+            created_at=ts,
+            scope="self",
+            source_type="chat",
+            attribution="character_self",
+            evidence_level="direct_statement",
+        )
+        c_new = await repo.create_disputed_pair_atomic(
+            character_id="tiandou",
+            existing_memory_id=c_old.id,
+            mem_type="fact",
+            content="吃火锅必放香菜",
+            created_at=ts,
+            scope="self",
+            source_type="chat",
+            attribution="character_self",
+            evidence_level="direct_statement",
+            reason="香菜偏好冲突",
+        )
+        res_keep = client.post(
+            f"/api/memories/{c_new.id}/resolve",
+            json={"character_id": "tiandou", "resolution": "keep_this"},
+        )
+        assert res_keep.status_code == 200
+        assert res_keep.json()["status"] == "active"
+        assert "conflict_with" not in res_keep.json()["metadata"]
+        old_after = await repo.get_memory("tiandou", c_old.id)
+        assert old_after is not None and old_after.status == "superseded"
+
+        # 再构造一对冲突测 keep_both
+        b_old = await repo.add_memory(
+            character_id="tiandou",
+            mem_type="preference",
+            content="夏天喜欢喝冰奶茶",
+            created_at=ts,
+            scope="self",
+            source_type="chat",
+            attribution="character_self",
+            evidence_level="direct_statement",
+        )
+        b_new = await repo.create_disputed_pair_atomic(
+            character_id="tiandou",
+            existing_memory_id=b_old.id,
+            mem_type="preference",
+            content="冬天喜欢喝热奶茶",
+            created_at=ts,
+            scope="self",
+            source_type="chat",
+            attribution="character_self",
+            evidence_level="direct_statement",
+            reason="误报冲突",
+        )
+        res_both = client.post(
+            f"/api/memories/{b_new.id}/resolve",
+            json={"character_id": "tiandou", "resolution": "keep_both"},
+        )
+        assert res_both.status_code == 200
+        assert res_both.json()["status"] == "active"
+        b_old_after = await repo.get_memory("tiandou", b_old.id)
+        assert b_old_after is not None and b_old_after.status == "active"
+
+        # 6. 软删除（status=deleted，从 status=all 隐藏）与硬删除（同步清理 memory_sources 与 FTS5）
+        soft_del = client.delete(f"/api/memories/{m2['id']}", params={"character_id": "tiandou", "hard": "false"})
+        assert soft_del.status_code == 200
+        assert soft_del.json()["hard"] is False
+        all_after_soft = client.get("/api/memories", params={"character_id": "tiandou", "status": "all"}).json()
+        assert all(x["id"] != m2["id"] for x in all_after_soft)
+
+        hard_del = client.delete(f"/api/memories/{c_new.id}", params={"character_id": "tiandou", "hard": "true"})
+        assert hard_del.status_code == 200
+        assert hard_del.json()["hard"] is True
+        assert await repo.get_memory("tiandou", c_new.id) is None
+        assert await repo.list_memory_sources("tiandou", c_new.id) == []
+        assert all(m.id != c_new.id for m in await repo.recall_relevant("tiandou", "香菜"))
+
+
+
 
 
 
