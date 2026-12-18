@@ -25,6 +25,58 @@ class MemoryManager:
     def __init__(self, repo: Repository):
         self.repo = repo
 
+    @staticmethod
+    def build_candidate_safe(raw: dict, **defaults) -> MemoryCandidate | None:
+        """对 LLM 返回的候选字典逐条做字段归一化与容错构造，避免非法枚举值中断整批任务。"""
+        if not isinstance(raw, dict):
+            return None
+        try:
+            content = str(raw.get("content") or defaults.get("content") or "").strip()
+            if len(content) < 4:
+                return None
+
+            raw_scope = str(raw.get("scope") or defaults.get("scope") or "unknown").strip().lower()
+            scope = raw_scope if raw_scope in _VALID_SCOPES else "unknown"
+
+            raw_type = str(raw.get("mem_type") or defaults.get("mem_type") or "fact").strip().lower()
+            mem_type = raw_type if raw_type in _VALID_TYPES else "fact"
+
+            raw_ev = str(raw.get("evidence_level") or defaults.get("evidence_level") or "inference").strip().lower()
+            evidence = raw_ev if raw_ev in _VALID_EVIDENCE else "inference"
+
+            def _safe_float(val, fallback: float) -> float:
+                try:
+                    return max(0.0, min(1.0, float(val)))
+                except (TypeError, ValueError):
+                    return fallback
+
+            confidence = _safe_float(raw.get("confidence", defaults.get("confidence", 0.6)), 0.6)
+            importance = _safe_float(raw.get("importance", defaults.get("importance", 0.5)), 0.5)
+
+            meta = dict(defaults.get("metadata") or {})
+            if isinstance(raw.get("metadata"), dict):
+                meta.update(raw["metadata"])
+
+            return MemoryCandidate(
+                scope=scope,  # type: ignore[arg-type]
+                mem_type=mem_type,  # type: ignore[arg-type]
+                content=content,
+                event_at=str(raw.get("event_at") if raw.get("event_at") is not None else defaults.get("event_at", "")).strip(),
+                valid_from=str(raw.get("valid_from") or defaults.get("valid_from") or "").strip(),
+                valid_to=str(raw.get("valid_to") or defaults.get("valid_to") or "").strip(),
+                observed_at=str(raw.get("observed_at") or defaults.get("observed_at") or "").strip(),
+                source_type=str(raw.get("source_type") or defaults.get("source_type") or "legacy").strip(),
+                source_ref=str(raw.get("source_ref") or defaults.get("source_ref") or "").strip(),
+                attribution=str(raw.get("attribution") or defaults.get("attribution") or "unknown").strip(),
+                evidence_level=evidence,  # type: ignore[arg-type]
+                confidence=confidence,
+                importance=importance,
+                metadata=meta,
+            )
+        except Exception as exc:
+            logger.warning("Skipping malformed memory candidate (%s): %r", exc, raw)
+            return None
+
     def review_candidate(self, cand: MemoryCandidate) -> MemoryCandidate | None:
         """确定性规则审核：校验来源归属、证据等级、时间语义与模拟内容隔离。"""
         content = (cand.content or "").strip()
@@ -146,13 +198,14 @@ class MemoryManager:
         new_candidate: MemoryCandidate,
         now_iso: str | None = None,
     ) -> MemoryOut | None:
-        """用新证据修正旧记忆：保留旧记录并标记为 superseded，建立 supersedes_id 链。"""
+        """在单事务内校验归属后用新证据修正旧记忆：保留旧记录并标记为 superseded，建立 supersedes_id 链。"""
         ts = now_iso or datetime.now(timezone.utc).isoformat()
         reviewed = self.review_candidate(new_candidate)
         if reviewed is None:
             return None
-        new_mem = await self.repo.add_memory(
+        return await self.repo.supersede_memory_atomic(
             character_id=character_id,
+            old_memory_id=old_memory_id,
             mem_type=reviewed.mem_type,
             content=reviewed.content,
             created_at=ts,
@@ -167,17 +220,20 @@ class MemoryManager:
             evidence_level=reviewed.evidence_level,
             confidence=reviewed.confidence,
             importance=reviewed.importance,
-            status="active",
-            supersedes_id=old_memory_id,
             metadata=reviewed.metadata,
-            updated_at=ts,
         )
-        await self.repo.supersede_memory(old_memory_id, new_mem, updated_at=ts)
-        return new_mem
 
     def _score_memory(self, mem: MemoryOut) -> float:
         ev_w = _EVIDENCE_WEIGHT.get(mem.evidence_level, 0.5)
         return mem.importance * 0.5 + ev_w * 0.3 + mem.confidence * 0.2
+
+    async def recall_profile(self, character_id: str, limit: int = 2) -> list[MemoryOut]:
+        """获取少量高重要性稳定长期档案（Profile），与话题相关检索分离。"""
+        try:
+            return await self.repo.recall_profile(character_id=character_id, limit=limit)
+        except Exception as exc:
+            logger.warning("Memory recall_profile failed (non-fatal) for %s: %s", character_id, exc)
+            return []
 
     async def recall_grouped(
         self,
@@ -185,7 +241,7 @@ class MemoryManager:
         query: str,
         max_total_chars: int = 900,
     ) -> dict[str, list[MemoryOut]]:
-        """按 scope 分区召回 active 记忆并控制总字符预算；异常时安全降级返回空字典。"""
+        """按 scope 仅召回与当前话题相关的 active 记忆（无命中返回空），并控制总字符预算。"""
         quotas = [
             ("self", 3),
             ("user", 3),
@@ -198,7 +254,7 @@ class MemoryManager:
 
         try:
             for scope, quota in quotas:
-                items = await self.repo.recall_memories(
+                items = await self.repo.recall_relevant(
                     character_id=character_id,
                     query=query,
                     scopes=[scope],

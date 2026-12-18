@@ -272,6 +272,7 @@ class SurfEngine:
 2. 大多数时候（约 65%）静默记下见闻即可（want_to_share 设为 false）；只有觉得特别好玩、离谱或刚下播很想找对方聊聊时设为 true。"""
 
         raw_mem_cands: list[dict] = []
+        llm_ok = False
         try:
             data = await self.llm.chat_json(
                 messages=[{"role": "user", "content": prompt}],
@@ -283,12 +284,14 @@ class SurfEngine:
             share_msg = str(data.get("share_message") or "").strip()
             if isinstance(data.get("memory_candidates"), list):
                 raw_mem_cands = [x for x in data["memory_candidates"] if isinstance(x, dict)][:3]
+            llm_ok = True
         except Exception as exc:
             logger.warning("Surf digest LLM failed for %s: %s", cand.item_key, exc)
             summary = f"在B站刷到了《{title}》"
             want_share = False
             share_msg = ""
 
+        initial_mem_status = "pending" if (llm_ok and self.memory_manager is not None) else ("failed" if not llm_ok else "completed")
         item = await self.repo.add_surf_item(
             character_id=char.meta.id,
             source_type=cand.source_type,
@@ -300,13 +303,14 @@ class SurfEngine:
             source_account_role=account_role,
             evidence_level=evidence_level,
             published_at=published_at,
+            memory_status=initial_mem_status,
             summary=summary,
             created_at=created_at,
             shared=False,
         )
 
-        # M1: 将结构化记忆候选提交统一 MemoryManager 审校入库
-        if self.memory_manager is not None:
+        # M1/M2.1: 仅在 LLM 成功理解内容时审校入库；提取失败或判定无长期价值时绝不写入虚假 Self Memory
+        if llm_ok and self.memory_manager is not None:
             mem_source_type = {
                 "self_replay": "bilibili_replay",
                 "self_video": "bilibili_video",
@@ -325,47 +329,31 @@ class SurfEngine:
             }
             to_ingest: list[MemoryCandidate] = []
             for mc in raw_mem_cands:
-                mc_content = str(mc.get("content") or "").strip()
-                if not mc_content:
-                    continue
                 mc_attr = str(mc.get("attribution") or "unknown").strip()
                 mc_ev = "audience_comment" if mc_attr == "audience" else evidence_level
-                to_ingest.append(
-                    MemoryCandidate(
-                        scope=str(mc.get("scope") or "unknown"),  # type: ignore[arg-type]
-                        mem_type=str(mc.get("mem_type") or "episode"),  # type: ignore[arg-type]
-                        content=mc_content,
-                        event_at=str(mc.get("event_at") or "").strip(),
-                        observed_at=created_at,
-                        source_type=mem_source_type,
-                        source_ref=f"surf:{item.id}:{cand.item_key}",
-                        attribution=mc_attr,
-                        evidence_level=mc_ev,  # type: ignore[arg-type]
-                        confidence=0.8 if mc_ev in ("direct_statement", "subtitle") else 0.68,
-                        importance=float(mc.get("importance") or 0.6),
-                        metadata=base_meta,
-                    )
+                built = MemoryManager.build_candidate_safe(
+                    mc,
+                    scope="unknown",
+                    mem_type="episode",
+                    observed_at=created_at,
+                    source_type=mem_source_type,
+                    source_ref=f"surf:{item.id}:{cand.item_key}",
+                    attribution=mc_attr,
+                    evidence_level=mc_ev,
+                    confidence=0.8 if mc_ev in ("direct_statement", "subtitle") else 0.68,
+                    importance=0.6,
+                    metadata=base_meta,
                 )
-            # 若 LLM 未显式返回候选但属于本人账号内容，沉淀 1 条可追溯保底记忆
-            if not to_ingest and summary:
-                fallback_scope = "self" if account_role == "character_self" else "external_perception"
-                fallback_attr = "character_self" if account_role == "character_self" else "third_party"
-                to_ingest.append(
-                    MemoryCandidate(
-                        scope=fallback_scope,  # type: ignore[arg-type]
-                        mem_type="episode" if cand.source_type == "self_replay" else "observation",
-                        content=summary,
-                        observed_at=created_at,
-                        source_type=mem_source_type,
-                        source_ref=f"surf:{item.id}:{cand.item_key}",
-                        attribution=fallback_attr,
-                        evidence_level=evidence_level,  # type: ignore[arg-type]
-                        confidence=0.72 if account_role == "character_self" else 0.55,
-                        importance=0.6 if account_role == "character_self" else 0.45,
-                        metadata=base_meta,
-                    )
-                )
-            await self.memory_manager.ingest_candidates(char.meta.id, to_ingest, now_iso=created_at)
+                if built is not None:
+                    to_ingest.append(built)
+
+            try:
+                if to_ingest:
+                    await self.memory_manager.ingest_candidates(char.meta.id, to_ingest, now_iso=created_at)
+                await self.repo.update_surf_item_memory_status(item.id, "completed")
+            except Exception as exc:
+                logger.warning("Surf memory ingestion failed for %s: %s", cand.item_key, exc)
+                await self.repo.update_surf_item_memory_status(item.id, "failed")
 
         return item, want_share, share_msg
 

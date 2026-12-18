@@ -738,4 +738,238 @@ async def test_memory_identity_m0_m1_m2_acceptance(tmp_path: Path):
     assert "ESP32" in extracted.content
 
 
+@pytest.mark.asyncio
+async def test_m2_1_hardening_regressions(tmp_path: Path):
+    """覆盖 M2.1 审查报告中的全部 5 项 P1 边界回归 + FTS5 历史重建与重复初始化幂等。"""
+    import aiosqlite
+    from backend.adapters.bilibili import BiliCandidate
+    from backend.core.memory_manager import MemoryManager
+    from backend.engines.memory_engine import MemoryEngine
+    from backend.engines.surf_engine import SurfEngine
+    from backend.schemas.models import MemoryCandidate
+
+    # [回归 6] 旧库已有历史记忆且尚无 FTS5 索引 -> 升级 + 重复 init 后可检索旧记忆
+    db_path = tmp_path / "hardening.db"
+    async with aiosqlite.connect(db_path) as conn:
+        await conn.executescript(
+            """
+            CREATE TABLE memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                character_id TEXT NOT NULL,
+                mem_type TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO memories (character_id, mem_type, content, created_at)
+            VALUES ('tiandou', 'daily_summary', '历史记录：去年在新疆吃过手抓羊肉', '2026-11-01T23:55:00+08:00');
+            """
+        )
+        await conn.commit()
+
+    db = Database(db_path)
+    await db.init()
+    await db.init()  # 重复初始化不应破坏索引
+    repo = Repository(db)
+    mm = MemoryManager(repo)
+
+    old_hits = await repo.recall_relevant("tiandou", "手抓羊肉")
+    assert len(old_hits) == 1
+    assert "手抓羊肉" in old_hits[0].content
+
+    # [回归 1 / P1-01] 无关查询（如问天气）不应召回其他无关记忆
+    await mm.ingest_candidates(
+        "tiandou",
+        [
+            MemoryCandidate(
+                scope="self",
+                mem_type="preference",
+                content="非常喜欢梅西和阿根廷国家队",
+                source_type="bilibili_replay",
+                source_ref="surf:1:BV1M",
+                attribution="character_self",
+                evidence_level="subtitle",
+                importance=0.9,
+            )
+        ],
+    )
+    assert await mm.recall_grouped("tiandou", "今天外面天气怎么样") == {}
+    assert "self" in await mm.recall_grouped("tiandou", "梅西比赛")
+
+    # [回归 3 / P1-03] 跨角色 supersede 必须被拦截，且原记忆保持 active
+    lanyin_mems = await mm.ingest_candidates(
+        "lanyin",
+        [
+            MemoryCandidate(
+                scope="self",
+                mem_type="fact",
+                content="兰音喜欢用 Logic Pro 写歌",
+                source_type="chat",
+                source_ref="msg:1",
+                attribution="character_self",
+                evidence_level="direct_statement",
+            )
+        ],
+    )
+    assert len(lanyin_mems) == 1
+    lanyin_mem_id = lanyin_mems[0].id
+    with pytest.raises(ValueError):
+        await mm.supersede(
+            "tiandou",
+            lanyin_mem_id,
+            MemoryCandidate(
+                scope="self",
+                mem_type="fact",
+                content="试图跨角色篡改",
+                source_type="chat",
+                attribution="character_self",
+                evidence_level="direct_statement",
+            ),
+        )
+    # 确认 lanyin 原记录完好且 tiandou 无脏数据
+    lanyin_after = await repo.list_memories("lanyin", scope="self", status="active")
+    assert len(lanyin_after) == 1 and lanyin_after[0].id == lanyin_mem_id
+    tiandou_all = await repo.list_memories("tiandou", status=None)
+    assert all("篡改" not in m.content for m in tiandou_all)
+
+    chars_dir = tmp_path / "characters"
+    chars_dir.mkdir()
+    (chars_dir / "tiandou.yaml").write_text(
+        Path("/root/soulcast/characters/tiandou.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (chars_dir / "lanyin.yaml").write_text(
+        Path("/root/soulcast/characters/lanyin.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    loader = CharacterLoader(chars_dir)
+
+    # [回归 2 / P1-02] 用户回忆过去事件不默认用聊天日期填 event_at，且保留精确 source_msg_ids
+    now = get_now("Asia/Shanghai")
+    m1 = await repo.add_message("lanyin", "user", "我去年就开始研究 ESP32 了", "g1", now.isoformat())
+    await repo.add_message("lanyin", "assistant", "好厉害呀", "g1", now.isoformat())
+    await repo.add_message("lanyin", "user", "最近还在调音频", "g1", now.isoformat())
+    await repo.add_message("lanyin", "assistant", "加油加油", "g1", now.isoformat())
+
+    class PastEventLLM:
+        async def chat_json(self, messages, temperature=0.35, max_tokens=450):
+            return {
+                "memories": [
+                    {
+                        "scope": "user",
+                        "mem_type": "fact",
+                        "content": "用户去年就开始研究 ESP32",
+                        "attribution": "user",
+                        "event_at": "",
+                        "source_msg_ids": [m1.id],
+                        "importance": 0.85,
+                    }
+                ]
+            }
+
+    me = MemoryEngine(repo=repo, loader=loader, llm=PastEventLLM(), memory_manager=mm)
+    past_mem = await me.summarize_day("lanyin", now.strftime("%Y-%m-%d"))
+    assert past_mem is not None
+    assert past_mem.event_at == ""
+    assert past_mem.source_ref == f"msg:{m1.id}"
+    assert past_mem.metadata["source_msg_ids"] == [m1.id]
+
+    # [回归 4 / P1-04] B 站 LLM 提取失败不生成虚假 Self Memory，且 memory_status=failed
+    class FakeBiliOne:
+        def __init__(self, bvid: str):
+            self.bvid = bvid
+
+        async def fetch_user_replay_collections(self, uid: str, limit: int = 3):
+            return [
+                BiliCandidate(
+                    source_type="self_replay",
+                    item_key=self.bvid,
+                    bvid=self.bvid,
+                    title="测试直播回放",
+                    url=f"https://www.bilibili.com/video/{self.bvid}",
+                    author="恬豆发芽了",
+                    author_uid="1660392980",
+                    pubdate=1766000000,
+                    tag="直播回放",
+                )
+            ]
+
+        async def fetch_user_videos(self, uid: str, limit: int = 4):
+            return []
+
+        async def fetch_user_dynamics(self, uid: str, limit: int = 3):
+            return []
+
+        async def search_videos(self, keyword: str, limit: int = 5):
+            return []
+
+        async def extract_video_context(self, bvid: str):
+            return {
+                "bvid": bvid,
+                "title": "测试直播回放",
+                "author": "恬豆发芽了",
+                "author_uid": "1660392980",
+                "level": "L2",
+                "evidence_level": "subtitle",
+                "content": "字幕内容",
+                "comments": [],
+            }
+
+    class FailingLLM:
+        async def chat_json(self, *args, **kwargs):
+            raise RuntimeError("LLM timeout")
+
+    async def noop_broadcast(_ev: dict):
+        pass
+
+    proactive = ProactiveService(
+        repo=repo, loader=loader, tts=FakeTTS(tmp_path / "a"), notifier=FakeNotifier(),
+        broadcast=noop_broadcast, has_active_clients=lambda: True, tts_global_enabled=False,
+    )
+    before_fail_count = len(await repo.list_memories("tiandou", status=None))
+    se_fail = SurfEngine(
+        repo=repo, loader=loader, llm=FailingLLM(), bilibili=FakeBiliOne("BV1FAIL"),
+        proactive=proactive, broadcast=noop_broadcast, memory_manager=mm,
+    )
+    failed_items = await se_fail.tick("tiandou", allow_proactive=False)
+    assert len(failed_items) == 1
+    assert failed_items[0].memory_status == "failed"
+    assert len(await repo.list_memories("tiandou", status=None)) == before_fail_count
+
+    # [回归 5 / P1-05] LLM 返回非法枚举值时单条归一化/容错，不中断冲浪任务
+    class BadEnumLLM:
+        async def chat_json(self, *args, **kwargs):
+            return {
+                "summary": "聊了唱歌和甜品",
+                "want_to_share": False,
+                "share_message": "",
+                "memory_candidates": [
+                    {
+                        "scope": "personal",  # 非法枚举
+                        "mem_type": "experience",  # 非法枚举
+                        "content": "非法枚举测试候选内容",
+                        "attribution": "character_self",
+                    },
+                    {
+                        "scope": "self",
+                        "mem_type": "episode",
+                        "content": "直播中聊到最近在练新歌",
+                        "attribution": "character_self",
+                    },
+                ],
+            }
+
+    se_bad = SurfEngine(
+        repo=repo, loader=loader, llm=BadEnumLLM(), bilibili=FakeBiliOne("BV1BADENUM"),
+        proactive=proactive, broadcast=noop_broadcast, memory_manager=mm,
+    )
+    ok_items = await se_bad.tick("tiandou", allow_proactive=False)
+    assert len(ok_items) == 1
+    refreshed = await repo.list_surf_items("tiandou", limit=5)
+    by_key = {s.item_key: s for s in refreshed}
+    assert by_key["BV1BADENUM"].memory_status == "completed"
+    self_mems = await repo.list_memories("tiandou", scope="self", status="active")
+    assert any("练新歌" in m.content for m in self_mems)
+
+
+
 

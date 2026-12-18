@@ -41,6 +41,7 @@ class MemoryEngine:
         )
         last_msg_id = recent_msgs[-1].id
 
+        valid_msg_ids = {m.id for m in recent_msgs}
         prompt = f"""请从下面 {target_date} 的聊天记录中，提炼有长期价值的记忆候选（过滤一次性无意义寒暄）。
 严格输出 JSON 对象：
 {{
@@ -50,6 +51,8 @@ class MemoryEngine:
       "mem_type": "fact | preference | episode | relationship",
       "content": "20到70字清晰简洁的长期记忆事实",
       "attribution": "user | character_self | unknown",
+      "event_at": "仅当对话明确说出具体事件发生日期时填 YYYY-MM-DD，否则留空字符串（绝不要把聊天当天日期误填为事件日期）",
+      "source_msg_ids": [12, 13],
       "importance": 0.7
     }}
   ],
@@ -74,47 +77,55 @@ class MemoryEngine:
             for item in raw_list[:5]:
                 if not isinstance(item, dict):
                     continue
-                content = str(item.get("content") or "").strip()
-                if not content:
-                    continue
-                scope = str(item.get("scope") or "unknown").strip()
-                if scope not in ("self", "user", "shared"):
-                    scope = "unknown"
-                candidates.append(
-                    MemoryCandidate(
-                        scope=scope,  # type: ignore[arg-type]
-                        mem_type=str(item.get("mem_type") or "fact").strip(),  # type: ignore[arg-type]
-                        content=content,
-                        event_at=target_date,
-                        observed_at=now.isoformat(),
-                        source_type="chat",
-                        source_ref=f"msg:{last_msg_id}",
-                        attribution=str(item.get("attribution") or ("user" if scope == "user" else "unknown")).strip(),
-                        evidence_level="direct_statement",
-                        confidence=0.85,
-                        importance=float(item.get("importance") or 0.65),
-                        metadata={"date": target_date, "message_count": len(recent_msgs)},
-                    )
+                raw_ids = item.get("source_msg_ids")
+                msg_ids = [
+                    int(mid)
+                    for mid in (raw_ids if isinstance(raw_ids, list) else [])
+                    if str(mid).isdigit() and int(mid) in valid_msg_ids
+                ]
+                primary_ref = f"msg:{msg_ids[0]}" if msg_ids else f"msg:{last_msg_id}"
+                raw_scope = str(item.get("scope") or "unknown").strip().lower()
+                safe_scope = raw_scope if raw_scope in ("self", "user", "shared") else "unknown"
+                built = MemoryManager.build_candidate_safe(
+                    {
+                        **item,
+                        "scope": safe_scope,
+                        "event_at": str(item.get("event_at") or "").strip(),
+                    },
+                    mem_type="fact",
+                    observed_at=now.isoformat(),
+                    source_type="chat",
+                    source_ref=primary_ref,
+                    attribution="user" if safe_scope == "user" else "unknown",
+                    evidence_level="direct_statement",
+                    confidence=0.85,
+                    importance=0.65,
+                    metadata={
+                        "chat_date": target_date,
+                        "source_msg_ids": msg_ids or [last_msg_id],
+                    },
                 )
+                if built is not None:
+                    candidates.append(built)
             if not candidates:
                 fb = str(data.get("fallback_summary") or "").strip()
                 if fb:
-                    candidates.append(
-                        MemoryCandidate(
-                            scope="unknown",
-                            mem_type="daily_summary",
-                            content=fb,
-                            event_at=target_date,
-                            observed_at=now.isoformat(),
-                            source_type="chat",
-                            source_ref=f"msg:{last_msg_id}",
-                            attribution="unknown",
-                            evidence_level="inference",
-                            confidence=0.6,
-                            importance=0.5,
-                            metadata={"date": target_date},
-                        )
+                    built_fb = MemoryManager.build_candidate_safe(
+                        {"content": fb},
+                        scope="unknown",
+                        mem_type="daily_summary",
+                        event_at="",
+                        observed_at=now.isoformat(),
+                        source_type="chat",
+                        source_ref=f"msg:{last_msg_id}",
+                        attribution="unknown",
+                        evidence_level="inference",
+                        confidence=0.6,
+                        importance=0.5,
+                        metadata={"chat_date": target_date, "source_msg_ids": [last_msg_id]},
                     )
+                    if built_fb is not None:
+                        candidates.append(built_fb)
         except Exception as exc:
             logger.warning("Structured chat memory extraction failed for %s: %s", character_id, exc)
             return None

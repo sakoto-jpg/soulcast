@@ -47,6 +47,7 @@ class SurfItemOut(BaseModel):
     source_account_role: str = ""
     evidence_level: str = ""
     published_at: str = ""
+    memory_status: Literal["pending", "completed", "failed"] = "completed"
     summary: str
     shared: bool = False
     created_at: str

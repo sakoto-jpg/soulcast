@@ -55,6 +55,9 @@ def _row_to_surf_item(row: aiosqlite.Row) -> SurfItemOut:
         ),
         evidence_level=row["evidence_level"] if "evidence_level" in keys and row["evidence_level"] else "",
         published_at=row["published_at"] if "published_at" in keys and row["published_at"] else "",
+        memory_status=(
+            row["memory_status"] if "memory_status" in keys and row["memory_status"] else "completed"
+        ),
         summary=row["summary"],
         shared=bool(row["shared"]),
         created_at=row["created_at"],
@@ -381,24 +384,88 @@ class Repository:
             row = await cur.fetchone()
             return _row_to_memory(row) if row else None
 
-    async def supersede_memory(
+    async def supersede_memory_atomic(
         self,
+        character_id: str,
         old_memory_id: int,
-        new_memory: MemoryOut,
-        updated_at: str,
-    ) -> None:
+        *,
+        mem_type: str,
+        content: str,
+        created_at: str,
+        scope: str,
+        event_at: str = "",
+        valid_from: str = "",
+        valid_to: str = "",
+        observed_at: str = "",
+        source_type: str = "legacy",
+        source_ref: str = "",
+        attribution: str = "unknown",
+        evidence_level: str = "inference",
+        confidence: float = 0.6,
+        importance: float = 0.5,
+        metadata: dict | None = None,
+    ) -> MemoryOut:
+        """在单个数据库事务内校验旧记忆归属与状态、创建新记忆并标记旧记忆为 superseded。"""
+        meta_json = json.dumps(metadata or {}, ensure_ascii=False)
         async with self.db.connect() as conn:
-            await conn.execute(
-                "UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ?",
-                (updated_at, old_memory_id),
+            conn.row_factory = aiosqlite.Row
+            cur = await conn.execute(
+                "SELECT id, character_id, status FROM memories WHERE id = ? AND character_id = ?",
+                (old_memory_id, character_id),
             )
+            old_row = await cur.fetchone()
+            if old_row is None:
+                raise ValueError(
+                    f"Target memory {old_memory_id} not found for character '{character_id}'"
+                )
+            if old_row["status"] != "active":
+                raise ValueError(
+                    f"Target memory {old_memory_id} is not active (status={old_row['status']})"
+                )
+
+            cursor = await conn.execute(
+                """
+                INSERT INTO memories (
+                    character_id, scope, mem_type, content,
+                    event_at, valid_from, valid_to, observed_at,
+                    source_type, source_ref, attribution, evidence_level,
+                    confidence, importance, status, supersedes_id,
+                    metadata_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+                """,
+                (
+                    character_id,
+                    scope,
+                    mem_type,
+                    content,
+                    event_at,
+                    valid_from,
+                    valid_to,
+                    observed_at or created_at,
+                    source_type,
+                    source_ref,
+                    attribution,
+                    evidence_level,
+                    float(confidence),
+                    float(importance),
+                    old_memory_id,
+                    meta_json,
+                    created_at,
+                    created_at,
+                ),
+            )
+            new_id = cursor.lastrowid
             await conn.execute(
-                "UPDATE memories SET supersedes_id = ?, updated_at = ? WHERE id = ?",
-                (old_memory_id, updated_at, new_memory.id),
+                "UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ? AND character_id = ?",
+                (created_at, old_memory_id, character_id),
             )
             await conn.commit()
+            cur2 = await conn.execute("SELECT * FROM memories WHERE id = ?", (new_id,))
+            new_row = await cur2.fetchone()
+            return _row_to_memory(new_row)
 
-    async def recall_memories(
+    async def recall_relevant(
         self,
         character_id: str,
         query: str,
@@ -406,12 +473,36 @@ class Repository:
         statuses: tuple[str, ...] = ("active",),
         limit: int = 8,
     ) -> list[MemoryOut]:
+        """仅召回与当前话题关键词真正相关的记忆；无命中时返回空列表，绝不兜底拉无关近期记忆。"""
         cleaned = re.sub(r"[^\w\u4e00-\u9fff]+", " ", query or "").strip()
-        tokens = [t for t in cleaned.split() if len(t) >= 2]
-        # 额外切出中文 2~4 字核心词，提高口语长句下的召回率
-        if len(tokens) == 1 and len(tokens[0]) > 6:
-            s = tokens[0]
-            tokens = [s[i : i + 3] for i in range(0, min(len(s) - 2, 12), 2)]
+        raw_tokens = [t for t in cleaned.split() if len(t) >= 2]
+        if not raw_tokens:
+            return []
+
+        # FTS5 trigram 词项（优先完整词及 3 字切词）
+        fts_tokens: list[str] = []
+        for t in raw_tokens:
+            if len(t) >= 3:
+                fts_tokens.append(t)
+                if len(t) > 6:
+                    fts_tokens.extend(t[i : i + 3] for i in range(0, min(len(t) - 2, 12), 2))
+
+        # LIKE 兜底词项：对无空格中文短语补充 2 字切分（剔除常见口语虚词，避免误召回）
+        stop_bigrams = {
+            "今天", "明天", "昨天", "现在", "最近", "怎么", "什么", "哪里", "为什么",
+            "一下", "一点", "这个", "那个", "觉得", "感觉", "可以", "有没有", "是不是",
+            "你好", "在吗", "干嘛", "外面", "时候", "因为", "所以", "但是", "如果",
+        }
+        like_tokens: list[str] = []
+        for t in raw_tokens:
+            if t not in stop_bigrams and t not in like_tokens:
+                like_tokens.append(t)
+            if len(t) >= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", t):
+                for i in range(0, min(len(t) - 1, 10)):
+                    bg = t[i : i + 2]
+                    if bg not in stop_bigrams and bg not in like_tokens:
+                        like_tokens.append(bg)
+        like_tokens = like_tokens[:8]
 
         scope_sql = ""
         scope_params: list = []
@@ -428,8 +519,8 @@ class Repository:
             conn.row_factory = aiosqlite.Row
             rows: list[aiosqlite.Row] = []
 
-            if tokens and self.db.fts_enabled:
-                fts_terms = [f'"{t}"' for t in tokens if len(t) >= 3][:5]
+            if self.db.fts_enabled and fts_tokens:
+                fts_terms = [f'"{t}"' for t in dict.fromkeys(fts_tokens)][:6]
                 if fts_terms:
                     match_expr = " OR ".join(fts_terms)
                     try:
@@ -447,13 +538,13 @@ class Repository:
                     except aiosqlite.OperationalError:
                         rows = []
 
-            if not rows and tokens:
-                like_clauses = " OR ".join(["m.content LIKE ?"] * min(len(tokens), 5))
+            if not rows and like_tokens:
+                like_clauses = " OR ".join(["m.content LIKE ?"] * len(like_tokens))
                 params: list = (
                     [character_id]
                     + status_params
                     + scope_params
-                    + [f"%{t}%" for t in tokens[:5]]
+                    + [f"%{t}%" for t in like_tokens]
                     + [limit * 2]
                 )
                 cur = await conn.execute(
@@ -467,19 +558,51 @@ class Repository:
                 )
                 rows = await cur.fetchall()
 
-            if not rows:
-                cur = await conn.execute(
-                    f"""
-                    SELECT m.* FROM memories m
-                    WHERE m.character_id = ? {status_sql} {scope_sql}
-                    ORDER BY m.importance DESC, m.id DESC
-                    LIMIT ?
-                    """,
-                    [character_id] + status_params + scope_params + [min(limit, 3)],
-                )
-                rows = await cur.fetchall()
-
             return [_row_to_memory(r) for r in rows[:limit]]
+
+    async def recall_profile(
+        self,
+        character_id: str,
+        scopes: tuple[str, ...] = ("user", "self"),
+        min_importance: float = 0.85,
+        limit: int = 2,
+    ) -> list[MemoryOut]:
+        """专门召回极少量高重要性的稳定长期偏好/事实（Profile），与话题相关召回分离。"""
+        scope_placeholders = ",".join(["?"] * len(scopes))
+        async with self.db.connect() as conn:
+            conn.row_factory = aiosqlite.Row
+            cur = await conn.execute(
+                f"""
+                SELECT * FROM memories
+                WHERE character_id = ?
+                  AND status = 'active'
+                  AND scope IN ({scope_placeholders})
+                  AND mem_type IN ('fact', 'preference', 'relationship')
+                  AND importance >= ?
+                  AND evidence_level IN ('direct_statement', 'subtitle')
+                ORDER BY importance DESC, confidence DESC, id DESC
+                LIMIT ?
+                """,
+                [character_id] + list(scopes) + [float(min_importance), limit],
+            )
+            rows = await cur.fetchall()
+            return [_row_to_memory(r) for r in rows]
+
+    async def recall_memories(
+        self,
+        character_id: str,
+        query: str,
+        scopes: list[str] | None = None,
+        statuses: tuple[str, ...] = ("active",),
+        limit: int = 8,
+    ) -> list[MemoryOut]:
+        return await self.recall_relevant(
+            character_id=character_id,
+            query=query,
+            scopes=scopes,
+            statuses=statuses,
+            limit=limit,
+        )
 
     async def search_memories(
         self,
@@ -487,7 +610,7 @@ class Repository:
         query: str,
         limit: int = 5,
     ) -> list[MemoryOut]:
-        return await self.recall_memories(character_id, query, limit=limit)
+        return await self.recall_relevant(character_id, query, limit=limit)
 
     async def list_memories(
         self,
@@ -561,6 +684,7 @@ class Repository:
         source_account_role: str = "",
         evidence_level: str = "",
         published_at: str = "",
+        memory_status: str = "completed",
     ) -> SurfItemOut:
         async with self.db.connect() as conn:
             conn.row_factory = aiosqlite.Row
@@ -569,9 +693,9 @@ class Repository:
                 INSERT OR IGNORE INTO surf_items (
                     character_id, source_type, item_key, title, url,
                     author, author_uid, source_account_role, evidence_level, published_at,
-                    summary, shared, created_at
+                    memory_status, summary, shared, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     character_id,
@@ -584,6 +708,7 @@ class Repository:
                     source_account_role,
                     evidence_level,
                     published_at,
+                    memory_status,
                     summary,
                     1 if shared else 0,
                     created_at,
@@ -596,6 +721,14 @@ class Repository:
             )
             row = await cur.fetchone()
             return _row_to_surf_item(row)
+
+    async def update_surf_item_memory_status(self, item_id: int, memory_status: str) -> None:
+        async with self.db.connect() as conn:
+            await conn.execute(
+                "UPDATE surf_items SET memory_status = ? WHERE id = ?",
+                (memory_status, item_id),
+            )
+            await conn.commit()
 
     async def mark_surf_item_shared(self, item_id: int) -> None:
         async with self.db.connect() as conn:

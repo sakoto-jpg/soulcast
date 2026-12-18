@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS surf_items (
     source_account_role TEXT NOT NULL DEFAULT '',
     evidence_level TEXT NOT NULL DEFAULT '',
     published_at TEXT NOT NULL DEFAULT '',
+    memory_status TEXT NOT NULL DEFAULT 'completed',
     summary TEXT NOT NULL,
     shared INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -166,12 +167,20 @@ class Database:
                 ("source_account_role", "TEXT NOT NULL DEFAULT ''"),
                 ("evidence_level", "TEXT NOT NULL DEFAULT ''"),
                 ("published_at", "TEXT NOT NULL DEFAULT ''"),
+                ("memory_status", "TEXT NOT NULL DEFAULT 'completed'"),
             ]
             for col_name, col_def in surf_migrations:
                 if col_name not in surf_cols:
                     await db.execute(f"ALTER TABLE surf_items ADD COLUMN {col_name} {col_def}")
+
             try:
+                cur = await db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_fts' LIMIT 1"
+                )
+                fts_existed = (await cur.fetchone()) is not None
                 await db.executescript(FTS_TRIGRAM_SQL)
+                if not fts_existed:
+                    await db.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
                 self.fts_enabled = True
             except aiosqlite.OperationalError:
                 self.fts_enabled = False
