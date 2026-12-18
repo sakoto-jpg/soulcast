@@ -35,7 +35,8 @@ flowchart LR
 | `backend/api/` | `routes.py` 提供 REST 接口（角色列表/配置读写、状态、历史消息、生活日志、记忆、运行时全局设置、语音开关与音频文件服务）；`ws.py` 管理活跃 WebSocket 连接与实时消息收发 |
 | `backend/core/character_loader.py` | 加载与保存 `characters/*.yaml`，基于文件 `mtime` 自动热重载，并通过 Pydantic 校验 |
 | `backend/core/runtime_config.py` | 运行时全局配置管理（持久化至 SQLite `app_state`，支持 LLM/TTS/推送/生活调度/冷却参数实时生效）与 `UserSchedule` 全局用户作息格式化 |
-| `backend/core/memory_manager.py` | 统一记忆审核与分区召回守门人：校验来源归属（防止观众评论/其他回放账号/模拟生活混入 `self`）、保留时间与证据等级、支持 `supersede` 修正链及带预算的按 `scope` 分区召回 |
+| `backend/core/memory_manager.py` | 统一记忆审核与分区召回守门人：校验来源归属（防止观众评论/其他回放账号/模拟生活混入 `self`）、保留时间与证据等级、多来源重复合并、冲突双向标记（`disputed`）、有效时间与 `supersede` 修正链，以及带预算的按 `scope` 分区召回（含克制型多来源画像召回） |
+| `backend/core/memory_consolidator.py` | 保守只读型记忆整合判定器：仅针对候选题与相关旧记忆输出 `distinct` / `corroborate` / `conflict` / `supersede` 四选一结构化判定，不直接改写旧记忆正文，LLM 异常时安全降级为 `distinct` |
 | `backend/core/prompt_builder.py` | 动态拼装 System Prompt（人设 + 情绪张力 + 实时时空/天气 + 用户作息提示 + 今日生活 + 近期 B 站见闻 + 分主体长期记忆 + `hard_rules` + `corrections` + 情绪标签要求）与历史上下文；解析 `||` 多气泡与 `[emotion]` 标签 |
 | `backend/core/chat_service.py` | 编排用户对话：落库 → 拉取上下文 → LLM 回复 → 拆气泡逐条落库并推送 → 后台 `asyncio.create_task` 异步合成 TTS 并推送 `audio_ready` / `audio_failed` |
 | `backend/core/proactive.py` | 统一主动消息出口（供 `LifeEngine` 及未来冲浪引擎共用）：校验静默时段、主动冷却与近期聊天冷却 → 落库 + WS 推送 + 异步 TTS + 无活跃客户端时企业微信提醒 |
@@ -51,7 +52,7 @@ flowchart LR
 - **`messages`**：聊天记录（`id`, `character_id`, `role`, `content`, `group_id`, `source`, `emotion`, `link_card`, `audio_path`, `audio_status`, `created_at`）。
 - **`life_logs`**：每日生活轨迹（`id`, `character_id`, `log_date`, `time_label`, `mood`, `activity`, `content`, `weather_snapshot`, `created_at`）。
 - **`surf_items`**：角色近期 B 站冲浪与回放见闻（`id`, `character_id`, `source_type`, `item_key`, `title`, `url`, `author`, `summary`, `shared`, `created_at`，按 `(character_id, item_key)` 唯一去重）。
-- **`memories`** + **`memories_fts`**：长期记忆摘要与 FTS5 `trigram` 全文索引（不支持 trigram 时自动降级为 `LIKE`）。
+- **`memories`** + **`memories_fts`** + **`memory_sources`**：长期记忆结构化记录、FTS5 `trigram` 全文索引（不支持 trigram 时自动降级为 `LIKE`）以及多来源证据追溯表（按 `memory_id` 关联每次提及的 `source_type`/`source_ref`/`evidence_level`/`excerpt`，支持重复记忆合并与来源追踪）。
 - **`app_state`**：轻量 KV 状态表（存储 `tts_enabled`、`last_proactive_at:<character_id>` 等）。
 
 ## 4. 关键调用链

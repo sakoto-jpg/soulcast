@@ -47,7 +47,11 @@ class SurfItemOut(BaseModel):
     source_account_role: str = ""
     evidence_level: str = ""
     published_at: str = ""
-    memory_status: Literal["pending", "completed", "failed"] = "completed"
+    memory_status: Literal["pending", "completed", "failed", "exhausted"] = "completed"
+    raw_text: str = ""
+    retry_count: int = 0
+    last_attempt_at: str = ""
+    next_retry_at: str = ""
     summary: str
     shared: bool = False
     created_at: str
@@ -82,6 +86,19 @@ class MemoryCandidate(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class MemorySourceOut(BaseModel):
+    id: int
+    memory_id: int
+    character_id: str
+    source_type: str
+    source_ref: str = ""
+    evidence_level: EvidenceLevel = "inference"
+    observed_at: str = ""
+    snippet: str = ""
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+
+
 class MemoryOut(BaseModel):
     id: int
     character_id: str
@@ -100,6 +117,7 @@ class MemoryOut(BaseModel):
     importance: float = 0.5
     status: MemoryStatus = "active"
     supersedes_id: int | None = None
+    source_count: int = 1
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: str
     updated_at: str = ""

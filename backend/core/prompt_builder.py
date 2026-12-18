@@ -133,7 +133,12 @@ def _format_memory_line(m: MemoryOut) -> str:
     date_part = (m.event_at or m.observed_at or m.created_at)[:10]
     src_label = _MEMORY_SOURCE_LABELS.get(m.source_type, m.source_type or "记录")
     ev_hint = _MEMORY_EVIDENCE_HINTS.get(m.evidence_level, "")
-    tag = f"{src_label}·{ev_hint}" if ev_hint else src_label
+    parts = [src_label]
+    if ev_hint:
+        parts.append(ev_hint)
+    if m.source_count > 1:
+        parts.append(f"{m.source_count}次印证")
+    tag = "·".join(parts)
     return f"- ({date_part} | {tag}) {m.content}"
 
 

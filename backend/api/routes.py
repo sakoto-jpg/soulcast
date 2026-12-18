@@ -17,6 +17,7 @@ from backend.schemas.models import (
     CharacterSummaryOut,
     LifeLogOut,
     MemoryOut,
+    MemorySourceOut,
     MessageOut,
     SurfItemOut,
 )
@@ -176,6 +177,16 @@ async def list_memories(
 ) -> list[MemoryOut]:
     cid = character_id or request.app.state.settings.default_character_id
     return await request.app.state.repo.list_memories(cid, limit=limit, scope=scope, status=status)
+
+
+@router.get("/memories/{memory_id}/sources", response_model=list[MemorySourceOut])
+async def list_memory_sources(
+    request: Request,
+    memory_id: int,
+    character_id: str | None = None,
+) -> list[MemorySourceOut]:
+    cid = character_id or request.app.state.settings.default_character_id
+    return await request.app.state.repo.list_memory_sources(cid, memory_id)
 
 
 @router.post("/memories/summarize")
